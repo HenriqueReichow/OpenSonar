@@ -1,5 +1,10 @@
 # Third-party notices
 
+## Fonts: IBM Plex Sans and IBM Plex Mono
+
+`src/opensonar/fonts/*.ttf` are IBM Plex, Copyright © 2017 IBM Corp. with Reserved Font Name "Plex",
+licensed under the SIL Open Font License, Version 1.1 (full text in `src/opensonar/fonts/OFL.txt`).
+
 ## `.aris` beam angle tables
 
 The beam angle tables in `src/opensonar/formats/aris.py` (`BEAM_ANGLES`) are derived from material
