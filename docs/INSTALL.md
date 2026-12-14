@@ -14,17 +14,17 @@ For development, the `pip install -e ".[gui,viewer]"` route of the README is sti
 2. Or build them locally (~5 min, needs internet; see [section 3](#3-building-the-packages)):
    ```sh
    sudo apt install fakeroot curl
-   sh packaging/build.sh                 # → dist/opensonar_4.1.0_amd64.deb and dist/opensonar-4.1.0-x86_64.AppImage
-   sudo apt install ./dist/opensonar_4.1.0_amd64.deb
+   sh packaging/build.sh                 # → dist/opensonar_4.2.0_amd64.deb and dist/opensonar-4.2.0-x86_64.AppImage
+   sudo apt install ./dist/opensonar_4.2.0_amd64.deb
    ```
-   With a local build, the AppImage commands below use `./dist/opensonar-4.1.0-x86_64.AppImage`.
+   With a local build, the AppImage commands below use `./dist/opensonar-4.2.0-x86_64.AppImage`.
 
 The commands below assume the downloaded file is in the current folder.
 
 ## 1. The .deb (recommended)
 
 ```sh
-sudo apt install ./opensonar_4.1.0_amd64.deb
+sudo apt install ./opensonar_4.2.0_amd64.deb
 ```
 This is the **only step that asks for a password**. It installs:
 
@@ -88,16 +88,16 @@ them).
 
 ## 2. The AppImage
 ```sh
-chmod +x opensonar-4.1.0-x86_64.AppImage
-./opensonar-4.1.0-x86_64.AppImage                 # the GUI (also by double-clicking it)
-./opensonar-4.1.0-x86_64.AppImage server …        # any opensonar command: server, ctl, export, network…
+chmod +x opensonar-4.2.0-x86_64.AppImage
+./opensonar-4.2.0-x86_64.AppImage                 # the GUI (also by double-clicking it)
+./opensonar-4.2.0-x86_64.AppImage server …        # any opensonar command: server, ctl, export, network…
 ```
 - It needs FUSE 2: `sudo apt install libfuse2` (22.04) or `libfuse2t64` (24.04). Without it:
   `./opensonar…AppImage --appimage-extract-and-run`.
 - No installation, so no menu entry, no polkit rule and no service. **Configure sonar network**
   creates the `opensonar-net` profile **for your user** the first time (NetworkManager allows that
   without a password in a local session) and activates it.
-- For a terminal command: `ln -s "$PWD/opensonar-4.1.0-x86_64.AppImage" ~/.local/bin/opensonar`.
+- For a terminal command: `ln -s "$PWD/opensonar-4.2.0-x86_64.AppImage" ~/.local/bin/opensonar`.
 - Uninstalling: delete the file, then `nmcli connection delete opensonar-net` if it was created.
 
 ## 3. Building the packages
