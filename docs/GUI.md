@@ -40,7 +40,9 @@ opensonar gui
 ### Look ("Abyss")
 `src/opensonar/theme.py`: deep blue-green surfaces, teal (#2EC4B6) for primary actions and selection,
 blue (#4DA8DA) dashed range rings and bearings, amber (#F4B942) for the ruler, coral (#FF6B6B) for
-recording, stop and lost pings. The default colormap, **Abyss**, goes from dark blue through teal to
+recording, stop and lost pings. Buttons have a bevel (light edge on top, dark below) and sink when
+pressed. Type is IBM Plex Sans, with IBM Plex Mono for numbers (inputs, status bar, axes); both ship
+with opensonar (SIL OFL). The default colormap, **Abyss**, goes from dark blue through teal to
 white, with its lowest level kept above the background so the empty fan stays visible. Only the screen
 changes; recorded data never does.
 

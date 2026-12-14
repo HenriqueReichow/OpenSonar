@@ -27,3 +27,6 @@ opensonar = "opensonar.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+opensonar = ["fonts/*"]

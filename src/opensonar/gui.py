@@ -141,6 +141,7 @@ def build(service=None, settings=None):
                 ax = self.getAxis(side)
                 ax.setPen(pg.mkPen(theme.BORDER))
                 ax.setTextPen(pg.mkPen(theme.MUTED))
+                ax.setStyle(tickFont=QtGui.QFont(theme.MONO, 9))
             self.image = pg.ImageItem()
             self.addItem(self.image)
             self.grid_items = []
@@ -1293,5 +1294,6 @@ def main(argv=None):
         QtWidgets.QMessageBox.critical(None, "opensonar", str(e))
         return 1
     w = build(service)
+    theme.polish(w)
     w.show()
     return app.exec()

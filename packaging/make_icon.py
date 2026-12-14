@@ -1,35 +1,25 @@
-"""Draws the opensonar icon (the same design as opensonar.svg) as PNG at the given sizes."""
-import math
+"""Renders the opensonar icon (opensonar.svg, the only source of the design) as PNG at the given sizes."""
+import os
 import sys
 
-from PIL import Image, ImageDraw
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6 import QtCore, QtGui, QtSvg  # noqa: E402
+
+SVG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "opensonar.svg")
 
 
 def icon(size):
-    s = 4 * size                                           # draw large, then downsample (antialiasing)
-    k = s / 256.0
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([8 * k, 8 * k, 248 * k, 248 * k], radius=44 * k, fill=(11, 22, 32, 255))
-    ox, oy, R = 128 * k, 214 * k, 118 * k
-    for i in range(int(R), 0, -1):                         # radial teal gradient
-        t = i / R
-        c = [(232, 255, 251), (46, 196, 182), (13, 74, 99)]
-        a, b, u = (c[0], c[1], t / 0.45) if t < 0.45 else (c[1], c[2], (t - 0.45) / 0.55)
-        col = tuple(int(a[j] + (b[j] - a[j]) * u) for j in range(3)) + (255,)
-        d.pieslice([ox - i, oy - i, ox + i, oy + i], 270 - 65, 270 + 65, fill=col)
-    line = (16, 60, 70, 255)                                # the dark lines of the SVG, blended
-    for r in (50, 85):
-        rr = r * k
-        d.arc([ox - rr, oy - rr, ox + rr, oy + rr], 270 - 65, 270 + 65, fill=line, width=int(5 * k))
-    for deg in (-35, 0, 35):
-        t = math.radians(deg)
-        d.line([ox, oy, ox + R * math.sin(t), oy - R * math.cos(t)], fill=line, width=int(5 * k))
-    d.ellipse([ox - 9 * k, oy - 9 * k, ox + 9 * k, oy + 9 * k], fill=(244, 185, 66, 255))
-    return img.resize((size, size), Image.LANCZOS)
+    img = QtGui.QImage(size, size, QtGui.QImage.Format_ARGB32_Premultiplied)
+    img.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(img)
+    p.setRenderHints(QtGui.QPainter.Antialiasing | QtGui.QPainter.SmoothPixmapTransform)
+    QtSvg.QSvgRenderer(SVG).render(p)
+    p.end()
+    return img
 
 
 if __name__ == "__main__":
+    app = QtGui.QGuiApplication(sys.argv[:1])
     out = sys.argv[1]
     for n in map(int, sys.argv[2:]):
         icon(n).save(f"{out}/opensonar_{n}.png")
