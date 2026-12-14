@@ -173,7 +173,7 @@ def main(argv=None):
     ex.add_argument("out_dir", help="output directory")
     ex.add_argument("--format", choices=("png", "tiff", "npy", "npz", "mp4"), action="append",
                     help="png/tiff: lossless 16 bit; npy: uint16 array; npz: uint16 array + metadata; "
-                         "mp4: colour video (Copper, auto intensity); repeatable (default: png)")
+                         "mp4: colour video (Abyss, auto intensity); repeatable (default: png)")
     ex.add_argument("--type", choices=("xy", "rtheta"), default="xy", help="Cartesian fan or R-Theta (default: xy)")
     ex.add_argument("--ping", type=int, action="append",
                     help="ping index (0 = first); can be repeated; default: all")
