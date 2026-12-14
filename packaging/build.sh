@@ -90,7 +90,7 @@ Depends: libc6 (>= 2.35), libegl1, libgl1, libglib2.0-0, libfontconfig1, libfree
 Recommends: network-manager
 Maintainer: Henrique Reichow <reichowhenrique@gmail.com>
 Homepage: https://github.com/HenriqueReichow/OpenSonar
-Description: open SDK and viewer for P900 and M900 imaging sonars
+Description: open SDK and viewer for imaging sonars (.son, .aris, .ddf, .oculus, .glf)
  Reads and writes .son files, renders the XY/R-Theta images,
  operates the sonar live over the network with its own driver, records in several
  formats and publishes the pings over ZeroMQ. Includes a graphical interface, the
