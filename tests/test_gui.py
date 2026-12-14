@@ -342,8 +342,8 @@ def test_settings_are_remembered(qtbot, server, tmp_path):
         qtbot.addWidget(w)
         return w
     w = make()
-    assert w.cmap.currentText() == "Copper" and w.auto.isChecked()
-    assert list(w.maps)[:4] == ["Copper", "Grayscale", "Jet", "Viridis"]
+    assert w.cmap.currentText() == "Abyss" and w.auto.isChecked()
+    assert list(w.maps)[:5] == ["Abyss", "Copper", "Grayscale", "Jet", "Viridis"]
     w.cmap.setCurrentText("Viridis")
     w.auto.setChecked(False)
     w.sensitivity.setValue(123)

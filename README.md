@@ -44,7 +44,7 @@ It is organised in layers, and each one can be used on its own:
 | | |
 |---|---|
 | **Operate the sonar** | discover sonars on the network (free or busy), connect, pick heads (several side by side), set range, gain and TVG, start/stop; one click sets up the PC's network for both families |
-| **See** | the fan in metres with range rings and bearings (Copper, gamma, Auto Intensity, Sensitivity/Intensity); cursor range/bearing, distance ruler, zoom |
+| **See** | the fan in metres with range rings and bearings (Abyss colormap, gamma, Auto Intensity, Sensitivity/Intensity); cursor range/bearing, distance ruler, zoom |
 | **Record** | any combination of the raw recording (`.son`, or `.aris` for those sonars), MP4 video, NPY, NPZ, 16-bit PNG/TIFF per ping with an index of UTC times; event marks with UTC time and text for syncing with the ROV |
 | **Play back** | `.son`, `.aris` and `.ddf` files with a time bar, speed, step and go-to-ping; export a range of pings in several formats |
 | **Share** | the service publishes every ping (raw signal + optional image, corrected UTC time) to any number of programs over ZeroMQ, and takes commands ([`docs/SERVER.md`](docs/SERVER.md)) |
@@ -187,7 +187,7 @@ turn. Range, gain and TVG only apply to a live sonar, not to a file (`.aris` son
 ### 6. Adjust the display
 The display ([`docs/DISPLAY.md`](docs/DISPLAY.md)) only changes what you
 see, never the data:
-- **Colormap**: our own Copper (default), Grayscale, Jet and Viridis; **.cmap folder…** loads `.cmap`
+- **Colormap**: our own Abyss (default), Copper, Grayscale, Jet and Viridis; **.cmap folder…** loads `.cmap`
   files you already have.
 - **Auto Intensity** (on): adjusts the brightness to every image. Turn it off to use:
   - **Sensitivity**: raise it to hide the background noise;

@@ -130,7 +130,7 @@ def export(path, out_dir, formats=("png",), kind="xy", pings=None, head=0, mappe
     """Exports pings of a recording (.son or .aris) in several formats at once.
 
     formats: any of npy, npz, png, tiff (one file per ping + index.csv, in out_dir/<name>_<fmt>/h<head>/)
-    and mp4 (out_dir/<name>_h<head>_<kind>.mp4, coloured with `mapper`, default Copper + auto intensity;
+    and mp4 (out_dir/<name>_h<head>_<kind>.mp4, coloured with `mapper`, default Abyss + auto intensity;
     fps None = the recorded ping rate). progress(done, total) → False cancels. Returns the number of pings.
     """
     from . import display
@@ -157,7 +157,7 @@ def export(path, out_dir, formats=("png",), kind="xy", pings=None, head=0, mappe
             dt = np.median(np.diff(t)) if len(t) > 1 else 0.1
             fps = min(max(1.0 / dt if dt > 0 else 10.0, 1.0), 60.0)
         video = VideoWriter(os.path.join(out_dir, f"{name}_h{head}_{kind}.mp4"), fps)
-        mapper = mapper or display.ColorMapper(display.colormap("Copper"))
+        mapper = mapper or display.ColorMapper(display.colormap(display.DEFAULTS["colormap"]))
     render = (lambda p: h.image(p, "xy", crop=True)) if kind == "xy" else (lambda p: h.image(p, "rtheta"))
     done = 0
     try:

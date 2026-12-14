@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-from . import display
+from . import display, theme
 from .client import Client, ServerError, Subscriber
 from .server import PUB_PORT, REP_PORT
 
@@ -123,19 +123,24 @@ def build(service=None, settings=None):
     QtCore, QtGui, QtWidgets = _qt()
     import pyqtgraph as pg
     pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
-    GREEN = (60, 200, 120)
+    GRID = theme.rgb(theme.WATER)
+    RULER = theme.rgb(theme.AMBER)
 
     class SonarView(pg.PlotWidget):
         """One head: the colour-mapped fan in metres, with range rings, bearing lines, cursor and ruler."""
 
         def __init__(self, head, title, on_cursor=None):
-            super().__init__(background="k")
+            super().__init__(background=theme.DEEP)
             self.head = head
             self.on_cursor = on_cursor
             self.setAspectLocked(True)
             self.setLabel("bottom", "x", "m")
             self.setLabel("left", "y", "m")
-            self.setTitle(title, color="#ccc", size="10pt")
+            self.setTitle(title, color=theme.MUTED, size="10pt")
+            for side in ("left", "bottom"):
+                ax = self.getAxis(side)
+                ax.setPen(pg.mkPen(theme.BORDER))
+                ax.setTextPen(pg.mkPen(theme.MUTED))
             self.image = pg.ImageItem()
             self.addItem(self.image)
             self.grid_items = []
@@ -147,9 +152,9 @@ def build(service=None, settings=None):
             self.ruler_on = False
             self.ruler_points = []
             self.ruler_distance = None
-            self._ruler_line = pg.PlotDataItem(pen=pg.mkPen((255, 220, 0), width=2), symbol="o", symbolSize=6,
-                                               symbolBrush=(255, 220, 0))
-            self._ruler_text = pg.TextItem(color=(255, 220, 0), anchor=(0, 1))
+            self._ruler_line = pg.PlotDataItem(pen=pg.mkPen(RULER, width=2), symbol="o", symbolSize=7,
+                                               symbolBrush=RULER)
+            self._ruler_text = pg.TextItem(color=RULER, anchor=(0, 1))
             self.addItem(self._ruler_line)
             self.addItem(self._ruler_text)
             self.scene().sigMouseMoved.connect(self._moved)
@@ -191,20 +196,20 @@ def build(service=None, settings=None):
             self.grid_items = []
             if not self.grid_on or radius <= 0:
                 return
-            pen = pg.mkPen(GREEN + (150,), width=1)
+            pen = pg.mkPen(GRID + (110,), width=1, style=QtCore.Qt.DashLine)
             step = next(p for p in (0.25, 0.5, 1, 2, 5, 10, 20, 25, 50) if radius / p <= 8)
             lim = self._fov or math.radians(65)
             a = np.linspace(-lim, lim, 121)
             for r in np.arange(step, radius + 1e-9, step):
                 ring = pg.PlotCurveItem(r * np.sin(a), r * np.cos(a), pen=pen)
-                label = pg.TextItem(f"{r:g} m", color=GREEN, anchor=(0.5, 1))
+                label = pg.TextItem(f"{r:g} m", color=GRID, anchor=(0.5, 1))
                 label.setPos(0, r)
                 self.grid_items += [ring, label]
             deg = 15
             for k in range(-int(math.degrees(lim) // deg), int(math.degrees(lim) // deg) + 1):
                 t = math.radians(k * deg)
                 ray = pg.PlotCurveItem([0, radius * math.sin(t)], [0, radius * math.cos(t)], pen=pen)
-                label = pg.TextItem(f"{k * deg}°", color=GREEN, anchor=(0.5, 1))
+                label = pg.TextItem(f"{k * deg}°", color=GRID, anchor=(0.5, 1))
                 label.setPos(1.04 * radius * math.sin(t), 1.04 * radius * math.cos(t))
                 self.grid_items += [ray, label]
             for it in self.grid_items:
@@ -423,6 +428,7 @@ def build(service=None, settings=None):
             self.family.setCurrentIndex(max(0, self.family.findData(self.settings.value("last_family", ""))))
             self.btn_connect_ip = W.QPushButton("Connect")
             self.btn_connect_ip.clicked.connect(lambda: self.connect_ip())
+            theme.set_role(self.btn_connect_ip, "primary")
             row.addWidget(self.ip)
             row.addWidget(self.family)
             row.addWidget(self.btn_connect_ip)
@@ -481,6 +487,8 @@ def build(service=None, settings=None):
             self.btn_start.clicked.connect(self.start)
             self.btn_stop = W.QPushButton("Stop")
             self.btn_stop.clicked.connect(self.stop)
+            theme.set_role(self.btn_start, "primary")
+            theme.set_role(self.btn_stop, "danger")
             row.addWidget(self.btn_start)
             row.addWidget(self.btn_stop)
             form.addRow(row)
@@ -533,7 +541,8 @@ def build(service=None, settings=None):
             scroll = W.QScrollArea()
             scroll.setWidget(side)
             scroll.setWidgetResizable(True)
-            scroll.setMinimumWidth(340)
+            scroll.setMinimumWidth(370)
+            scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
             dock = W.QDockWidget("Controls")
             dock.setObjectName("controls")
             dock.setWidget(scroll)
@@ -544,13 +553,13 @@ def build(service=None, settings=None):
             self.status_conn = W.QLabel()
             self.status_cursor = W.QLabel()
             self.status_rec = W.QLabel()
-            self.status_rec.setStyleSheet("color: #e33; font-weight: bold")
+            self.status_rec.setStyleSheet(f"color: {theme.CORAL}; font-weight: bold")
             self.status_rate = W.QLabel()
             self.status_lost = W.QLabel()
             self.status_utc = W.QLabel()
             self.status_clock = W.QLabel()
             self.status_link = W.QLabel()                      # streaming sonars: no frames, reconnections
-            self.status_link.setStyleSheet("color: #d80; font-weight: bold")
+            self.status_link.setStyleSheet(f"color: {theme.WARN}; font-weight: bold")
             self.statusBar().addWidget(self.status_conn, 1)
             self.statusBar().addWidget(self.status_link)
             self.statusBar().addWidget(self.status_cursor)
@@ -563,6 +572,7 @@ def build(service=None, settings=None):
             tb = self.addToolBar("Tools")
             tb.setObjectName("tools")
             self.act_record = QtGui.QAction("● Record", self, checkable=True)
+            self.act_record.setObjectName("record")
             self.act_record.setToolTip("Record every ping to a .son file (in the service)")
             self.act_record.triggered.connect(self._record_clicked)
             self.act_mark = QtGui.QAction("⚑ Mark", self, shortcut="M")
@@ -580,6 +590,7 @@ def build(service=None, settings=None):
             for a in (self.act_record, self.act_mark, None, self.act_ruler, None, self.act_png, self.act_tiff,
                       self.act_export):
                 tb.addSeparator() if a is None else tb.addAction(a)
+            tb.widgetForAction(self.act_record).setObjectName("record")
 
         def _build_playback(self):
             W = QtWidgets
@@ -592,6 +603,7 @@ def build(service=None, settings=None):
             self.btn_play = W.QPushButton("▶")
             self.btn_play.setCheckable(True)
             self.btn_play.setToolTip("Play / pause")
+            theme.set_role(self.btn_play, "primary")
             self.btn_play.clicked.connect(self._play_clicked)
             self.btn_fwd = W.QPushButton("⏭")
             self.btn_fwd.setToolTip("Next ping")
@@ -974,7 +986,7 @@ def build(service=None, settings=None):
             if latest or (self._rate and now - self._rate[-1] > 2):
                 self.status_rate.setText(f"{len(self._rate) / 2.0:.1f} pings/s")
                 self.status_lost.setText(f"lost {self.lost}")
-                self.status_lost.setStyleSheet("color: #e33" if self.lost else "")
+                self.status_lost.setStyleSheet(f"color: {theme.CORAL}" if self.lost else "")
             if self._last_msg is not None:
                 self.status_utc.setText("UTC " + self._last_msg.meta["utc"][11:23])
 
@@ -1274,6 +1286,7 @@ def main(argv=None):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv if argv is None else argv)
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
+    theme.apply(app)
     try:
         service = Service()
     except ServerError as e:
