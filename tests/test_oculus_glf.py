@@ -95,6 +95,18 @@ class TestOculus(unittest.TestCase):
             self.assertAlmostEqual(f.timestamp, 1718205660.089)
             self.assertEqual(f.sound_speed, 1485.0)
 
+    def test_read_from_another_thread(self):
+        """The service opens the file in one thread and reads the pings in its acquisition thread."""
+        import threading
+        path = os.path.join(self.dir.name, "t.oculus")
+        write_oculus(path, self.data, self.bearings)
+        with opensonar.open(path) as s:
+            out = []
+            t = threading.Thread(target=lambda: out.append(s.heads[0].ping(1).intensity))
+            t.start()
+            t.join()
+            np.testing.assert_array_equal(out[0], self.data[1])
+
     def test_not_a_ping(self):
         msg = bytearray(oculus_message(self.data[0], self.bearings))
         struct.pack_into("<H", msg, 6, 0x22)

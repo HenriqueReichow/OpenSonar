@@ -107,6 +107,23 @@ class TestWithoutData(unittest.TestCase):
         self.assertEqual(struct.unpack_from(">I", times)[0], 2)
         self.assertEqual(struct.unpack_from(">IHI", times, 4), (0, 0, s._pings[0][0]))
 
+    def test_unclosed_file_opens(self):
+        """Power cut or killed process: the file opens with the pings up to the last checkpoint."""
+        from unittest import mock
+        path = os.path.join(self.dir.name, "cut.son")
+        heads = [_synthetic_head(), _synthetic_head()]
+        w = SonWriter(path, heads)
+        self.assertEqual([SonFile(path).n_pings(h) for h in (0, 1)], [0, 0])    # readable right away
+        with mock.patch("opensonar.writer.CHECKPOINT_S", 0.0):
+            for k in range(6):
+                w.add(_synthetic_ping(3000, k), k % 2)
+        w._f.flush()                                    # no close(): what a crash leaves on disk
+        s = SonFile(path)
+        self.assertEqual([s.n_pings(0), s.n_pings(1)], [3, 3])
+        self.assertEqual(s.ping(2, 1).number, 5)
+        w.close()
+        self.assertEqual(SonFile(path).n_pings(0), 3)
+
     def test_missing_head(self):
         with SonWriter(os.path.join(self.dir.name, "x.son"), [_synthetic_head()]) as w:
             with self.assertRaises(ValueError):

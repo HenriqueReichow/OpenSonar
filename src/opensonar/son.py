@@ -195,6 +195,8 @@ class SonFile:
         self.fpga = 0
         self.heads = []
         self._read_configuration(self.read_object(cfg_block))
+        if not self.indices.get(1):
+            raise SonError("no ping index: the recording was not closed")
         self._pings = self._read_ping_index(self.read_object(self.indices[1]))
 
     # --- block layer ---

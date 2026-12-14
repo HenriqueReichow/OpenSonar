@@ -8,7 +8,9 @@
 
 Layout: block 0 = header; configuration from block 1; one block chain per ping, in arrival order;
 indices 1–5 at the end. Each block: u32 next, u32 previous, 4088 data bytes.
-Without `close()` the file has no index.
+The indices and the header are also rewritten every few seconds while recording (checkpoints), so a
+file that is never closed (power cut, killed process) still opens, with the pings up to the last
+checkpoint; the superseded index chains stay in the file unused.
 """
 import os
 import struct
@@ -24,6 +26,7 @@ REVISION = 14
 BLOCK_DATA = BLOCK_SIZE - 8
 ORIENTATION_SIZE = 82
 ORIENT_NO_TRANSDUCER = 5
+CHECKPOINT_S = 10.0                 # s between index checkpoints while recording
 
 
 # ---------------------------------------------------------------- serialization
@@ -144,10 +147,11 @@ class SonWriter:
         self.n_heads = len(heads)
         self._f = open(path, "wb")
         self._next_block = 1
-        self._f.write(b"\xcd" * BLOCK_SIZE)             # final header written on close()
+        self._f.write(b"\xcd" * BLOCK_SIZE)             # header: written at each checkpoint
         self._pings = [[] for _ in heads]               # first block of each ping, per head
         self._order = []                                # (ping order in the file, head, block)
         self._cfg_block = self._write_chain(configuration(heads, sonar_type, name, serial, firmware, fpga))
+        self._checkpoint()
 
     @classmethod
     def for_sonar(cls, path, sonar):
@@ -178,10 +182,12 @@ class SonWriter:
         block = self._write_chain(ping_records(ping, k))
         self._pings[head].append(block)
         self._order.append((k, head, block))
+        # every CHECKPOINT_S, and only after 5 % more pings, so the unused index chains stay small
+        if time.monotonic() - self._checked >= CHECKPOINT_S and k + 1 - self._checked_pings >= max(1, k // 20):
+            self._checkpoint()
 
-    def close(self):
-        if self._f.closed:
-            return
+    def _checkpoint(self):
+        """Appends the indices and points the header at them; the file then opens with every ping so far."""
         idx1 = struct.pack(">I", self.n_heads) + b"".join(
             struct.pack(f">I{len(l)}I", len(l), *l) for l in self._pings)
         idx2 = struct.pack(">I", len(self._order)) + b"".join(struct.pack(">IHI", *e) for e in self._order)
@@ -192,6 +198,14 @@ class SonWriter:
                + b"".join(struct.pack(">HI", t, b) for t, b in indices))
         self._f.seek(0)
         self._f.write(hdr)
+        self._f.flush()
+        os.fsync(self._f.fileno())
+        self._checked, self._checked_pings = time.monotonic(), len(self._order)
+
+    def close(self):
+        if self._f.closed:
+            return
+        self._checkpoint()
         self._f.close()
 
     def __enter__(self):

@@ -126,7 +126,7 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
 
 
 def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split=None, duration=None,
-            n_pings=None, aris=False, out=print):
+            n_pings=None, aris=False, system_type=None, out=print):
     """Headless recording: connects, pings `heads` in turn and writes every ping to `out_base`.son (or .aris),
     starting a new numbered file every `split` minutes. Stops on Ctrl+C, SIGTERM, `duration` s or `n_pings`.
     Returns the list of files written."""
@@ -142,7 +142,8 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
     base = os.path.splitext(out_base)[0] if os.path.splitext(out_base)[1].lower() in (".son", ".aris") else out_base
     if os.path.dirname(base):
         os.makedirs(os.path.dirname(base), exist_ok=True)
-    s = open_sonar(source, family="aris") if aris else open_sonar(source)
+    options = {"system_type": system_type} if system_type is not None else {}
+    s = open_sonar(source, family="aris", **options) if aris else open_sonar(source)
     files, writer, k = [], None, 0
     try:
         _banner(s, out)
@@ -270,6 +271,7 @@ def main(argv=None):
     rc.add_argument("--duration", type=float, metavar="S", help="stop after S seconds")
     rc.add_argument("--pings", type=int, help="stop after N pings")
     rc.add_argument("--aris", action="store_true", help="the sonar is of the .aris family")
+    rc.add_argument("--system-type", type=int, help=".aris family: system type, when no beacon is heard")
     ds = sub.add_parser("discover", help="look for sonars on the network (multicast 224.192.45.34)")
     ds.add_argument("--timeout", type=float, default=2.0, help="seconds to wait (default: 2)")
     sv = sub.add_parser("server", help="service: owns the sonar, records, publishes pings over ZeroMQ (docs/SERVER.md)")
@@ -320,7 +322,7 @@ def main(argv=None):
             if args.range and len(args.range) > 2:
                 ap.error("--range takes 1 or 2 values")
             record(args.source, args.out, args.head or [0], args.range, args.gain, args.tvg, args.split,
-                   args.duration, args.pings, args.aris)
+                   args.duration, args.pings, args.aris, args.system_type)
         elif args.command == "discover":
             from .net import discover
             found = discover(args.timeout)

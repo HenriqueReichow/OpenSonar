@@ -63,7 +63,8 @@ class OculusFile:
     def __init__(self, path):
         self.path = path
         try:
-            self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            # read-only, and the service reads it from its acquisition thread
+            self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
             self._ids = [r[0] for r in self._db.execute("SELECT entryId FROM data ORDER BY entryId")]
             src = self._db.execute("SELECT dataSourceId, dataSourceName FROM dataSources").fetchone()
             props = dict(self._db.execute("SELECT key, value FROM dataSourceProperties WHERE dataSourceId=?",
