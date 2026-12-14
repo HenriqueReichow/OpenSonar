@@ -166,7 +166,8 @@ def ctl(address, words, out=print):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="opensonar", description="Open SDK for P900 and M900 sonars.")
+    ap = argparse.ArgumentParser(prog="opensonar", description="Open software for imaging sonars: reads .son, .aris, .ddf, .oculus and .glf "
+                                 "recordings; drives P900/M900 and .aris sonars live.")
     sub = ap.add_subparsers(dest="command", required=True)
     ex = sub.add_parser("export", help="export images from a .son, .aris, .ddf, .oculus or .glf file")
     ex.add_argument("file", help=".son, .aris, .ddf, .oculus or .glf file")

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "opensonar"
 version = "4.1.0"
-description = "Open SDK for P900 and M900 sonars: .son files, images, live network acquisition and viewer"
+description = "Open SDK for imaging sonars: .son, .aris, .ddf, .oculus and .glf recordings, images, live acquisition (P900/M900, .aris) and viewer"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"

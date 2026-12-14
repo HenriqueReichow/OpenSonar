@@ -2,7 +2,7 @@
 Type=Application
 Name=opensonar
 GenericName=Sonar viewer
-Comment=Operate P900 and M900 sonars: live fan, recording, playback
+Comment=Operate imaging sonars: live fan, recording, playback of .son, .aris, .ddf, .oculus and .glf
 Exec=opensonar gui
 Icon=opensonar
 Terminal=false

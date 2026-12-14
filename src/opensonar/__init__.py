@@ -1,4 +1,4 @@
-"""opensonar — open SDK for P900 and M900 sonars."""
+"""opensonar — open SDK for imaging sonars (.son, .aris, .ddf, .oculus, .glf; live P900/M900 and .aris)."""
 from .son import SonFile, SonError, OpenSonarError
 from .image import rtheta, xy
 from .frame import Frame
