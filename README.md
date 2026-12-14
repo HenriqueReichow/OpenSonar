@@ -68,6 +68,8 @@ above 0.999.
 | **P900 / M900** (raw signal) | ✅ native driver | `.son` read and write | reference images (> 0.999) and a real M900/2250-130 |
 | **`.aris`** (lens, beamformed) | ✅ driver ([`docs/ARIS_LIVE.md`](docs/ARIS_LIVE.md)) | `.aris` read and write ([`docs/ARIS_FORMAT.md`](docs/ARIS_FORMAT.md)) | the published sample recording; live only against the emulator so far |
 | **`.ddf`** (lens, beamformed) | — | `.ddf` read ([`docs/DDF_FORMAT.md`](docs/DDF_FORMAT.md)) | public recordings, version 3, 96 beams |
+| **`.oculus`** (beamformed) | — | `.oculus` read ([`docs/OCULUS_FORMAT.md`](docs/OCULUS_FORMAT.md)) | real recordings, 256 beams |
+| **`.glf`** (beamformed) | — | `.glf` read ([`docs/GLF_FORMAT.md`](docs/GLF_FORMAT.md)) | real recordings, 256 and 512 beams |
 
 Independent project, not affiliated with any manufacturer. It reads file formats and protocols that are
 publicly documented or were analysed for interoperability.
@@ -409,6 +411,8 @@ src/opensonar/
   frame.py         common Frame, XY fan of any frame
   formats/aris.py  .aris reader/writer, beam angle tables, live sample reordering
   formats/ddf.py   .ddf reader, lens model
+  formats/oculus.py .oculus reader
+  formats/glf.py   .glf reader
   net.py           P900/M900 network protocol, 5/7 codec, driver and discovery
   aris_net.py      .aris live driver (beacons, protobuf commands, frame parts, reconnection)
   netsetup.py      the opensonar-net network profile

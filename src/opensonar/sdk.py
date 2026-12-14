@@ -29,7 +29,7 @@ class NoPing(ApiError):
 def open(source=None, **options):  # noqa: A001 — opensonar.open is the public entry point
     """Opens a sonar.
 
-    source: path of a .son file; "ip" or "ip:port" of a sonar on the network (real or emulated);
+    source: path of a .son, .aris, .ddf, .oculus or .glf file; "ip" or "ip:port" of a sonar on the network (real or emulated);
     None = the first sonar that answers multicast discovery.
     options (network): timeout, sync_clock, discovery_timeout.
     options (.ddf file): sound_speed (m/s; these files do not record it, default 1457).
@@ -342,6 +342,24 @@ class DdfFileSonar(FrameFileSonar):
         return DdfFile(path, self._sound_speed or NOMINAL_SOUND_SPEED)
 
 
+class OculusFileSonar(FrameFileSonar):
+    """A .oculus recording."""
+    sonar_type = "oculus"
+
+    def _reader(self, path):
+        from .formats.oculus import OculusFile
+        return OculusFile(path)
+
+
+class GlfFileSonar(FrameFileSonar):
+    """A .glf recording."""
+    sonar_type = "glf"
+
+    def _reader(self, path):
+        from .formats.glf import GlfFile
+        return GlfFile(path)
+
+
 class LiveArisSonar(Sonar):
     """A live sonar of the .aris family (opensonar.aris_net), one head whose pings are `Frame`s."""
     live = True
@@ -411,7 +429,8 @@ class LiveArisSonar(Sonar):
 
 
 # file extension → Sonar class; each sonar family registers its recording format here
-FILE_FORMATS = {".son": FileSonar, ".aris": ArisFileSonar, ".ddf": DdfFileSonar}
+FILE_FORMATS = {".son": FileSonar, ".aris": ArisFileSonar, ".ddf": DdfFileSonar, ".oculus": OculusFileSonar,
+                ".glf": GlfFileSonar}
 
 
 class Stream:

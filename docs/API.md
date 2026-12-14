@@ -23,6 +23,8 @@ with opensonar.open("192.168.1.45") as s:        # or "recording.son" / ".aris" 
 | a name ending in `.son` | `FileSonar` (read-only) |
 | a name ending in `.aris` | `ArisFileSonar` (read-only, one head whose pings are `Frame`s) |
 | a name ending in `.ddf` | `DdfFileSonar` (the same; option `sound_speed`, m/s, default 1457) |
+| a name ending in `.oculus` | `OculusFileSonar` (the same) |
+| a name ending in `.glf` | `GlfFileSonar` (the same) |
 | any other existing file | `ApiError` (unknown format) |
 | `"ip"` or `"ip:port"` | `LiveSonar` through the native driver (`opensonar.net`); default port 1149 |
 | `None` | multicast discovery; opens the first sonar that answers |
@@ -129,7 +131,7 @@ emulator in another process, the P900 records 18.7 pings/s and shows 9.5 fps.
 All derive from `opensonar.OpenSonarError`: `SonError` (file), `opensonar.net.NetError` (network) and
 `ApiError` (API usage, such as a missing head, an adjustment on a file or a ping out of range), with
 `NoPing` (a live ping that did not come within `timeout`). The readers and the `.aris` driver raise
-`opensonar.formats.aris.ArisError`, `opensonar.formats.ddf.DdfError` and `opensonar.aris_net.ArisNetError`.
+`opensonar.formats.aris.ArisError`, `opensonar.formats.ddf.DdfError`, `opensonar.formats.oculus.OculusError`, `opensonar.formats.glf.GlfError` and `opensonar.aris_net.ArisNetError`.
 
 ## Command line on top of the API
 `opensonar live SOURCE [--head N] [--range [START] STOP] [--gain G] [--tvg T] [--npz DIR] [--record FILE.son] [--pings N]`
