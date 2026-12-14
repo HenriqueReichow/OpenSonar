@@ -65,6 +65,7 @@ class Service:
     def __init__(self, host="127.0.0.1", rep_port=REP_PORT, pub_port=PUB_PORT, spawn=True, wait=15.0):
         self.rep = f"tcp://{host}:{rep_port}"
         self.pub = f"tcp://{host}:{pub_port}"
+        self.remote = host not in ("127.0.0.1", "localhost")
         self.process = None
         self.client = Client(self.rep, timeout=1.0)
         if not self._alive():
@@ -1111,7 +1112,9 @@ def build(service=None, settings=None):
             from .media import VideoWriter
             base = os.path.abspath(path[:-4] if path.lower().endswith(".son") else path)
             service_formats = [f for f in formats if f != "mp4"]
-            if service_formats and self._call(self.c.record, base, service_formats) is None:
+            # a service on another machine records in its own working folder (/var/lib/opensonar)
+            target = os.path.basename(base) if self.service.remote else base
+            if service_formats and self._call(self.c.record, target, service_formats) is None:
                 self.act_record.setChecked(False)
                 return False
             self.video = None
@@ -1282,14 +1285,16 @@ def build(service=None, settings=None):
     return MainWindow(service or Service(), settings)
 
 
-def main(argv=None):
+def main(argv=None, host=None):
+    """host: the machine running `opensonar server --bind 0.0.0.0` (e.g. the vehicle); None = this one,
+    starting the service if needed."""
     QtCore, _, QtWidgets = _qt()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv if argv is None else argv)
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
     theme.apply(app)
     try:
-        service = Service()
+        service = Service() if host is None else Service(host, spawn=False)
     except ServerError as e:
         QtWidgets.QMessageBox.critical(None, "opensonar", str(e))
         return 1
