@@ -5,7 +5,7 @@ from setuptools import setup
 package = "opensonar_ros"
 setup(
     name=package,
-    version="4.2.0",
+    version="4.2.1",
     packages=[package],
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package}"]),

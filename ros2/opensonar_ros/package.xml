@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>opensonar_ros</name>
-  <version>4.2.0</version>
+  <version>4.2.1</version>
   <description>ROS 2 node for P900 and M900 sonars: a client of the opensonar service (ZeroMQ) that publishes the XY fan, the raw pings, head info, status, event marks and diagnostics.</description>
   <maintainer email="reichowhenrique@gmail.com">Henrique Reichow</maintainer>
   <license>MIT</license>
