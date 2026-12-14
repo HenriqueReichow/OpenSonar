@@ -30,11 +30,15 @@
   the only client, PING every second, automatic reconnection, busy sonar refused.
 - **`.ddf` recordings** (`formats/ddf.py`, `DDF_FORMAT.md`): version 3 read, lens beam model, UTC times,
   14° vertical aperture; checked on public recordings.
+- **`.oculus` recordings** (`formats/oculus.py`, `OCULUS_FORMAT.md`): SQLite log, version-2 ping messages,
+  8-bit images, bearings table; checked on 8 real recordings.
+- **`.glf` recordings** (`formats/glf.py`, `GLF_FORMAT.md`): ZIP log, image records of versions 2 and 3,
+  range step from the sample rate; checked on 9 real recordings.
 - **Integration**: the GUI (type selector, free/busy in discovery, no-frames notice), service,
   export and ROS 2 (`BeamFrame` topic, optional simulator imaging-sonar output) work with every family.
 - **Network profile**: 192.168.1.10/24 + 169.254.10.10/16 on the same card; ufw rules for UDP 56124
   and 56125 when ufw is active.
-- **Tests**: 131 (`python -m pytest -q tests`).
+- **Tests**: 124 + 1 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two
@@ -46,6 +50,8 @@ heads), through the driver, the service, the GUI and ROS 2. Only tested in a buc
   and the sample recording.
 - **`.ddf`**: version 4, 48 beams and the long-range lens have no sample files; the `reverse` flag of
   the file header is not interpreted; beam left/right not checked on a known scene.
+- **`.oculus`**: 16-bit images and per-row gain have no samples; left/right of the bearings not checked.
+- **`.glf`**: compressed ranges have no samples; left/right of the bearings not checked; the recording PC clock is taken as is.
 - 3D reconstruction: vehicle pose per frame, using `vertical_fov` (known for `.ddf`, not for `.aris`).
 - ROS 2 stage 2: ProjectedSonarImage, live parameters, services, TF, replay `/clock`, RViz,
   launch_testing.
