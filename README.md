@@ -17,7 +17,7 @@ OpenSonar is an open alternative, written from scratch, with its own specificati
 the image algorithm and the network protocol (`docs/`). The goal is a generic tool for the main imaging
 sonars, aimed at 3D reconstruction. Two families are supported: sonars that send the raw signal and
 are beamformed here (P900/M900), and sonars that form the beams in an acoustic lens and send ready
-frames (`.aris`, `.ddf`). Both end up in one common `Frame` (intensities on a range × beam angle grid),
+frames (`.aris`, `.ddf`, `.oculus`, `.glf`). Both end up in one common `Frame` (intensities on a range × beam angle grid),
 which the GUI, the service, the recording and ROS 2 share. It was developed as an undergraduate thesis
 (TCC) and is MIT-licensed.
 
@@ -34,9 +34,9 @@ It is organised in layers, and each one can be used on its own:
                  │   opensonar server    │   owns the sonar, records, publishes every ping (UTC)
                  └──────────┬──────────┘
                  ┌──────────┴──────────┐
-                 │  Python SDK         │   drivers, readers (.son/.aris/.ddf), .son/.aris writers,
+                 │  Python SDK         │   drivers, readers (.son/.aris/.ddf/.oculus/.glf), .son/.aris writers,
                  └──────────┬──────────┘   XY/R-Theta images, common Frame
-                 sonar, or .son / .aris / .ddf file
+                 sonar, or a .son/.aris/.ddf/.oculus/.glf file
 ```
 
 ## What it does
@@ -46,7 +46,7 @@ It is organised in layers, and each one can be used on its own:
 | **Operate the sonar** | discover sonars on the network (free or busy), connect, pick heads (several side by side), set range, gain and TVG, start/stop; one click sets up the PC's network for both families |
 | **See** | the fan in metres with range rings and bearings (Abyss colormap, gamma, Auto Intensity, Sensitivity/Intensity); cursor range/bearing, distance ruler, zoom |
 | **Record** | any combination of the raw recording (`.son`, or `.aris` for those sonars), MP4 video, NPY, NPZ, 16-bit PNG/TIFF per ping with an index of UTC times; event marks with UTC time and text for syncing with the ROV |
-| **Play back** | `.son`, `.aris` and `.ddf` files with a time bar, speed, step and go-to-ping; export a range of pings in several formats |
+| **Play back** | `.son`, `.aris`, `.ddf`, `.oculus` and `.glf` files with a time bar, speed, step and go-to-ping; export a range of pings in several formats |
 | **Share** | the service publishes every ping (raw signal + optional image, corrected UTC time) to any number of programs over ZeroMQ, and takes commands ([`docs/SERVER.md`](docs/SERVER.md)) |
 | **Program** | a Python API for files and live sonars: `opensonar.open(...)`, XY/R-Theta images, the common `Frame`, `.son` writing ([`docs/API.md`](docs/API.md)) |
 | **ROS 2** | `ros2/`: a Humble node publishing the fan, the raw pings or the beam frames, head info, diagnostics, and optionally the ping in a simulator's imaging-sonar message ([`ros2/README.md`](ros2/README.md)) |
@@ -170,7 +170,7 @@ was already running, the window uses it and leaves it running).
   free or busy (taken by another program). Select one and press **Connect to selected** (or double-click it).
 - Or type the IP (`192.168.1.45`, or `ip:port`), choose the type (**P900 / M900** or **.aris sonar**)
   and press **Connect**. The last IP and type are remembered.
-- Or **Open recording…** to play a `.son`, `.aris` or `.ddf` back, at the pace it was recorded.
+- Or **Open recording…** to play a `.son`, `.aris`, `.ddf`, `.oculus` or `.glf` back, at the pace it was recorded.
 - With a `.aris` sonar, the status bar warns when no frame arrives within ~5 s of connecting (the sonar
   may have refused the settings) and when the connection dropped and came back.
 
@@ -215,7 +215,7 @@ container the walls dominate Auto Intensity, so turn it off and lower the Intens
 
 ## Using the command line
 
-### Recordings (`.son`, `.aris`, `.ddf`)
+### Recordings (`.son`, `.aris`, `.ddf`, `.oculus`, `.glf`)
 
 ```sh
 # every ping as a fan (16-bit PNG)
@@ -233,7 +233,7 @@ opensonar export recording.son out/ --format npy --format mp4
 # play the recording back in a simple window, as if it were live
 opensonar live recording.son
 
-# the same commands take .aris and .ddf files
+# the same commands take .aris, .ddf, .oculus and .glf files
 opensonar export sample.aris out/ --format npz
 ```
 
@@ -299,7 +299,11 @@ opensonar ctl status|heads|discover|connect|range|gain|tvg|start|stop|record|sto
 
 ## Python usage
 
-The same API works for a file, a real sonar and the emulator ([`docs/API.md`](docs/API.md)):
+The same API works for a file, a real sonar and the emulator ([`docs/API.md`](docs/API.md)).
+
+> **Installed from the .deb or the AppImage?** Their Python is bundled and isolated, so `import opensonar`
+> does not work in your own Python. To use the API, install it in your environment (once; editable, so a
+> `git pull` is enough to update): `pip install -e /path/to/OpenSonar`.
 
 ```python
 import numpy as np
@@ -307,7 +311,7 @@ import opensonar
 from opensonar.writer import SonWriter
 
 with opensonar.open("192.168.1.45") as sonar:            # or "recording.son", or None (discovery)
-                                                      # .aris/.ddf files, or ("ip", family="aris")
+                                                      # .aris/.ddf/.oculus/.glf files, or ("ip", family="aris")
     print(sonar)                                      # model, serial, heads
     head = sonar.head(0)
     head.adjust_range(1.0, 20.0)                      # live only
@@ -340,10 +344,11 @@ leaves at a different angle. OpenSonar computes a spectrogram of each transducer
 angle, time ↔ range). Then it corrects the delay of each frequency inside the chirp, applies the per-beam
 gain, maps each pixel to the right sector and blends the overlapping sectors. ([`docs/IMAGING.md`](docs/IMAGING.md)).
 
-**Image (`.aris`, `.ddf`).** The lens forms the beams: each frame is already intensities per beam and
+**Image (`.aris`, `.ddf`, `.oculus`, `.glf`).** The sonar forms the beams: each frame is already intensities per beam and
 range sample. Only the geometry is needed: the range of each sample from the timing in the frame
-header, and a measured angle per beam (the lens spaces them unevenly) ([`docs/ARIS_FORMAT.md`](docs/ARIS_FORMAT.md),
-[`docs/DDF_FORMAT.md`](docs/DDF_FORMAT.md)).
+header, and an angle per beam (a measured lens table, or the bearings stored in the file)
+([`docs/ARIS_FORMAT.md`](docs/ARIS_FORMAT.md), [`docs/DDF_FORMAT.md`](docs/DDF_FORMAT.md),
+[`docs/OCULUS_FORMAT.md`](docs/OCULUS_FORMAT.md), [`docs/GLF_FORMAT.md`](docs/GLF_FORMAT.md)).
 
 **File.** A `.son` is a chain of 4096-byte blocks, with configuration and pings in big-endian binary
 records and the signal compressed with zlib ([`docs/SON_FORMAT.md`](docs/SON_FORMAT.md)).
@@ -434,7 +439,7 @@ tools/
 examples/          minimal subscriber of the service
 packaging/         .deb and AppImage build (build.sh), container tests, icon, systemd unit, polkit rule
 ros2/              ROS 2 packages (messages + node)
-docs/              install, GUI guide, time sync, formats (.son/.aris/.ddf), imaging, display, protocols, service, API, live checklist, status
+docs/              install, GUI guide, time sync, formats (.son/.aris/.ddf/.oculus/.glf), imaging, display, protocols, service, API, live checklist, status
 ```
 
 ---

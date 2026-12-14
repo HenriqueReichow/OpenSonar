@@ -12,7 +12,7 @@ the service owns the sonar, and the node turns its ZeroMQ messages into ROS topi
 running, the node starts one, and stops it when the node exits. The node needs only `python3-zmq` and
 `numpy`, not the opensonar library: the ROS Python (3.10) is not the Python bundled in the opensonar `.deb`.
 
-> **Status:** image, raw (P900/M900) or beam frames (`.aris`, `.ddf`), info, status, events,
+> **Status:** image, raw (P900/M900) or beam frames (`.aris`, `.ddf`, `.oculus`, `.glf`), info, status, events,
 > diagnostics and the optional simulator imaging-sonar output, tested with both emulators. Next: R-Theta as `marine_acoustic_msgs/ProjectedSonarImage`, parameters changing
 > while running, the start/stop/record/mark services, TF, replay with `/clock`, RViz config and
 > launch_testing tests.
@@ -55,7 +55,7 @@ GUI and the node against the same service (they share it).
 To use the repository's service instead of the installed one, set
 `server_command: "/path/to/opensonar/.venv/bin/opensonar server"` in the parameter file.
 
-**Replay of a recording:** `source:=/path/recording.son` (or `.aris`, `.ddf`) already publishes the file at the recorded
+**Replay of a recording:** `source:=/path/recording.son` (or `.aris`, `.ddf`, `.oculus`, `.glf`) already publishes the file at the recorded
 pace, with the recorded timestamps. Publishing `/clock` for `use_sim_time` comes in the next stage.
 
 Several programs can share the sonar: the GUI and the node can both be clients of the same service.
