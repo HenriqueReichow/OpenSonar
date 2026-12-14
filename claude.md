@@ -2,14 +2,15 @@
 
 ## Goal
 Open software, on Linux, for imaging sonars, aimed at 3D reconstruction. Families: P900/M900 (raw
-signal, beamformed here; `.son` read/write, live), `.aris` (lens; read/write, live) and `.ddf` (lens;
-read). Every family ends up in the common `Frame`; render, record, share the pings (service, GUI, ROS 2).
+signal, beamformed here; `.son` read/write, live), `.aris` (lens; read/write, live), `.ddf` (lens;
+read), `.oculus` and `.glf` (beamformed; read). Every family ends up in the common `Frame`; render, record, share the pings (service, GUI, ROS 2).
 
-## Status (v4.1.0) — see docs/STATUS.md
+## Status (v4.2.0) — see docs/STATUS.md
 - `.son` reader/writer, R-Theta and XY images, native network driver, emulator, API, ZeroMQ service,
   GUI, recording/export in several formats, corrected UTC, .deb/AppImage, ROS 2.
 - Common `Frame` layer; `.aris` reader/writer, live driver (only client, keepalive, reconnection, busy
   refusal) and emulator; `.ddf` version 3 reader; optional simulator imaging-sonar output in ROS 2.
+- `.oculus` and `.glf` readers; Abyss look (theme, IBM Plex fonts, bevelled buttons, new icon).
 - Validated with a real M900/2250 (in a bucket); `.aris` against the sample file and the emulator; `.ddf`
   against public recordings.
 - **Still to do**: images with real echoes (FURG tank); `.aris` on a real sonar; `.ddf` v4/48 beams/LR;

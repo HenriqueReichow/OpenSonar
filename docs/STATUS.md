@@ -1,4 +1,4 @@
-# Current status (v4.1.0)
+# Current status (v4.2.0)
 
 ## Done
 - **`.son` reader** (`son.py`): revisions 7, 10, 13 and 14 (`SON_FORMAT.md`).

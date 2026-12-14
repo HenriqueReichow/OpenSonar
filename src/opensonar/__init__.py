@@ -4,4 +4,4 @@ from .image import rtheta, xy
 from .frame import Frame
 from .sdk import open, ApiError, NoPing, Stream  # noqa: A004 — opensonar.open is the public entry point
 
-__version__ = "4.1.0"
+__version__ = "4.2.0"
