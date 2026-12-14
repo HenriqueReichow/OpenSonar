@@ -2,7 +2,9 @@
 
 opensonar export FILE.son|.aris|.ddf|.oculus|.glf DIR/ [--format png|tiff|npz] [--type xy|rtheta] [--ping N]
 opensonar live IP|FILE.son [--head N] [--range [START] STOP] [--gain G] [--tvg T] [--npz DIR] [--record FILE.son] [--pings N]
+opensonar record IP|FILE OUT [--head N ...] [--range [START] STOP] [--split MIN] [--duration S] [--pings N]
 opensonar discover
+opensonar server | gui [--host IP] | web | ctl ...   (docs/SERVER.md, docs/EMBEDDED.md)
 """
 import argparse
 import json
@@ -123,6 +125,74 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
     return k
 
 
+def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split=None, duration=None,
+            n_pings=None, aris=False, out=print):
+    """Headless recording: connects, pings `heads` in turn and writes every ping to `out_base`.son (or .aris),
+    starting a new numbered file every `split` minutes. Stops on Ctrl+C, SIGTERM, `duration` s or `n_pings`.
+    Returns the list of files written."""
+    import signal
+    from .sdk import NoPing, open as open_sonar
+    from .writer import raw_writer
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    if os.path.isdir(out_base) or out_base.endswith(os.sep):               # a folder: name by the UTC start time
+        out_base = os.path.join(out_base, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    base = os.path.splitext(out_base)[0] if os.path.splitext(out_base)[1].lower() in (".son", ".aris") else out_base
+    if os.path.dirname(base):
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+    s = open_sonar(source, family="aris") if aris else open_sonar(source)
+    files, writer, k = [], None, 0
+    try:
+        _banner(s, out)
+        for i in heads:
+            h = s.head(i)
+            if range_:
+                start, stop_ = (h.limits[0], range_[0]) if len(range_) == 1 else range_
+                h.adjust_range(start, stop_)
+            if gain is not None:
+                h.adjust_gain(gain)
+            if tvg is not None:
+                h.adjust_tvg(tvg)
+        streaming = hasattr(s, "link_status")
+        if streaming:
+            s.drop_queued()
+        t0 = opened = time.time()
+        last_report = t0
+        while (n_pings is None or k < n_pings) and (duration is None or time.time() - t0 < duration):
+            if writer is None or (split and time.time() - opened >= split * 60):
+                if writer is not None:
+                    writer.close()
+                    out(f"closed {files[-1]}")
+                writer, path = raw_writer(f"{base}_{len(files):03d}" if split else base, s)
+                files.append(path)
+                opened = time.time()
+                out(f"recording to {path}")
+            for i in heads:
+                h = s.head(i)
+                if h.n_pings is not None and h._next >= h.n_pings:
+                    n_pings = k                                 # end of the file
+                    break
+                try:
+                    p = h.ping(timeout=0.5) if streaming else h.ping()
+                except NoPing:
+                    continue
+                writer.add(p, i)
+                k += 1
+            if time.time() - last_report >= 5:
+                last_report = time.time()
+                out(f"{k} ping(s), {k / (last_report - t0):.1f} pings/s")
+    except KeyboardInterrupt:
+        out("stopped")
+    finally:
+        if writer is not None:
+            writer.close()
+        s.close()
+        out(f"{k} ping(s) recorded in {len(files)} file(s)")
+    return files
+
+
 CTL_USAGE = """commands:
   status | heads | discover [TIMEOUT] | connect [IP|FILE.son] | disconnect
   range HEAD [START] STOP | gain HEAD G | tvg HEAD T
@@ -189,6 +259,17 @@ def main(argv=None):
     lv.add_argument("--record", metavar="FILE.son", help="record every ping in a .son (rev 14)")
     lv.add_argument("--pings", type=int, help="stop after N pings (default: until closed/Ctrl+C)")
     lv.add_argument("--no-window", action="store_true", help="no window (terminal/NPZ only)")
+    rc = sub.add_parser("record", help="record without a window or service (embedded use)")
+    rc.add_argument("source", help="sonar IP (or ip:port), or a recording to copy")
+    rc.add_argument("out", help="output file name (.son or .aris is added), or a folder to name the file by the UTC start time")
+    rc.add_argument("--head", type=int, action="append", help="head to ping (repeatable; default: 0)")
+    rc.add_argument("--range", type=float, nargs="+", metavar="M", help="stop range, or start and stop, in metres")
+    rc.add_argument("--gain", type=float, help="gain")
+    rc.add_argument("--tvg", type=float, help="TVG")
+    rc.add_argument("--split", type=float, metavar="MIN", help="start a new numbered file every MIN minutes")
+    rc.add_argument("--duration", type=float, metavar="S", help="stop after S seconds")
+    rc.add_argument("--pings", type=int, help="stop after N pings")
+    rc.add_argument("--aris", action="store_true", help="the sonar is of the .aris family")
     ds = sub.add_parser("discover", help="look for sonars on the network (multicast 224.192.45.34)")
     ds.add_argument("--timeout", type=float, default=2.0, help="seconds to wait (default: 2)")
     sv = sub.add_parser("server", help="service: owns the sonar, records, publishes pings over ZeroMQ (docs/SERVER.md)")
@@ -199,8 +280,14 @@ def main(argv=None):
     sv.add_argument("--head", type=int, action="append", help="head to ping with SOURCE (repeatable; default: 0)")
     sv.add_argument("--image", action="store_true", help="also publish the XY image (u16) of every ping")
     sv.add_argument("--record", metavar="FILE.son", help="record every ping from the start (with SOURCE)")
-    sub.add_parser("gui", help="graphical interface (starts the service by itself if needed)")
+    gu = sub.add_parser("gui", help="graphical interface (starts the service by itself if needed)")
+    gu.add_argument("--host", help="use the service of another machine (started there with --bind 0.0.0.0)")
     sub.add_parser("network", help="activate the opensonar-net network profile (192.168.1.10/24 + 169.254.10.10/16 on the wired card)")
+    wb = sub.add_parser("web", help="web page to run the service from a browser (embedded computers, BlueOS)")
+    wb.add_argument("--port", type=int, default=9450, help="HTTP port (default: 9450)")
+    wb.add_argument("--bind", default="0.0.0.0", help="interface to listen on (default: all)")
+    wb.add_argument("--service", default="tcp://127.0.0.1:4545", help="service command address")
+    wb.add_argument("--data", default=".", help="folder for the recordings (default: current folder)")
     ct = sub.add_parser("ctl", help="send one command to the service", epilog=CTL_USAGE,
                         formatter_class=argparse.RawDescriptionHelpFormatter)
     ct.add_argument("--address", default="tcp://127.0.0.1:4545", help="service command address")
@@ -217,15 +304,23 @@ def main(argv=None):
             return 0
         if args.command == "gui":
             from .gui import main as gui_main
-            return gui_main()
+            return gui_main(host=args.host)
         if args.command == "server":
             from .server import run
             run(args.source, args.bind, args.rep_port, args.pub_port, args.head, args.image, args.record)
+        elif args.command == "web":
+            from .web import run as web_run
+            web_run(args.port, args.bind, args.service, args.data)
         elif args.command == "ctl":
             ctl(args.address, args.words)
         elif args.command == "export":
             for fmt in dict.fromkeys(args.format or ["png"]):
                 export(args.file, args.out_dir, fmt, args.type, args.ping)
+        elif args.command == "record":
+            if args.range and len(args.range) > 2:
+                ap.error("--range takes 1 or 2 values")
+            record(args.source, args.out, args.head or [0], args.range, args.gain, args.tvg, args.split,
+                   args.duration, args.pings, args.aris)
         elif args.command == "discover":
             from .net import discover
             found = discover(args.timeout)

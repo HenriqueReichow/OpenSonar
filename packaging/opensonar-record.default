@@ -1,0 +1,17 @@
+# Settings of opensonar-record.service (off by default):
+#   sudo systemctl enable --now opensonar-record
+# After a change: sudo systemctl restart opensonar-record
+# It records from boot until it is stopped; if the sonar is not there yet it tries again every 5 s.
+
+# Sonar IP (or ip:port).
+OPENSONAR_SOURCE="192.168.1.45"
+
+# Folder (ending in /) for the recordings; each start makes <UTC time>_000.son, _001.son, ...
+# Prefer a USB SSD to the SD card.
+OPENSONAR_OUT="/var/lib/opensonar/recordings/"
+
+# Other options of `opensonar record` (see `opensonar record --help`). Examples:
+#   --head 0 --head 1     both heads of a two-head sonar (they ping in turn)
+#   --range 30            stop range in metres
+#   --aris                a sonar of the .aris family
+OPENSONAR_ARGS="--head 0 --split 10"

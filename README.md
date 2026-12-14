@@ -50,6 +50,7 @@ It is organised in layers, and each one can be used on its own:
 | **Share** | the service publishes every ping (raw signal + optional image, corrected UTC time) to any number of programs over ZeroMQ, and takes commands ([`docs/SERVER.md`](docs/SERVER.md)) |
 | **Program** | a Python API for files and live sonars: `opensonar.open(...)`, XY/R-Theta images, the common `Frame`, `.son` writing ([`docs/API.md`](docs/API.md)) |
 | **ROS 2** | `ros2/`: a Humble node publishing the fan, the raw pings or the beam frames, head info, diagnostics, and optionally the ping in a simulator's imaging-sonar message ([`ros2/README.md`](ros2/README.md)) |
+| **Embed** | on a Raspberry Pi or any small computer without a screen: install without the interface, record from boot (`opensonar record`, split files), web page, BlueOS extension, topside `opensonar gui --host` ([`docs/EMBEDDED.md`](docs/EMBEDDED.md)) |
 | **Install** | `.deb` for Ubuntu 22.04/24.04 and an AppImage, with Python bundled: menu entry, `opensonar` command, optional systemd service ([`docs/INSTALL.md`](docs/INSTALL.md)) |
 | **Test without hardware** | emulated sonars that speak each protocol and replay a `.son` or a `.aris` |
 
@@ -117,6 +118,10 @@ Python and every dependency are bundled. The .deb also creates the **opensonar-n
 network with one click and no password. Details, the service, uninstalling and building the packages:
 [`docs/INSTALL.md`](docs/INSTALL.md).
 
+### Raspberry Pi / embedded (no graphical interface)
+`sudo sh packaging/install-embedded.sh` from a clone of the repository, or the BlueOS extension:
+[`docs/EMBEDDED.md`](docs/EMBEDDED.md).
+
 ### From source (development)
 
 Requires Python 3.9 or newer (Linux; the network part was tested on Ubuntu).
@@ -135,7 +140,7 @@ This installs the `opensonar` command. Pick only what you need:
 |---|---|---|
 | (none) `pip install -e .` | numpy, pillow | reading/writing `.son`, images, export, live acquisition without a window |
 | `[viewer]` | matplotlib | the simple window of `opensonar live` |
-| `[server]` | pyzmq | `opensonar server` / `opensonar ctl` / `opensonar.client` |
+| `[server]` | pyzmq | `opensonar server` / `ctl` / `web` / `opensonar.client` (the embedded install) |
 | `[gui]` | PySide6, pyqtgraph, pyzmq, imageio-ffmpeg | `opensonar gui` (with MP4 video) |
 | `[video]` | imageio-ffmpeg (bundles ffmpeg) | `opensonar export --format mp4` |
 
@@ -377,6 +382,7 @@ evidence.
 | Native driver with the real sonar | ✅ connection, settings, recording; 🔄 images with real echoes ([`docs/LIVE.md`](docs/LIVE.md)) |
 | Graphical interface | ✅ connection, heads, acquisition, display, recording, marks, playback, tools, export; tested offscreen with the emulator and with the real sonar |
 | ZeroMQ service + Python client | ✅ tested with the emulator and the real sonar ([`docs/SERVER.md`](docs/SERVER.md)) |
+| Embedded use | ✅ headless install and BlueOS image on arm64 (emulated) with the emulator; 🔄 real Raspberry Pi / BlueOS ([`docs/EMBEDDED.md`](docs/EMBEDDED.md)) |
 | Common `Frame` layer | ✅ every family; XY fan from any frame |
 | `.aris` reader/writer | ✅ against the published sample recording |
 | `.aris` live driver | ✅ against the emulator (keepalive, reconnection, busy sonar); 🔄 real sonar |

@@ -1,0 +1,143 @@
+"""`opensonar web`: a small web page to run the service from a browser (embedded computers, BlueOS).
+
+GET  /                    the page
+GET  /register_service    BlueOS sidebar entry
+GET  /api/status          service status; POST /api/<command> with a JSON body runs that command
+GET  /files               recordings in the data folder; GET /files/<name> downloads one
+
+Only the standard library; the commands go to the service (`opensonar server`) through opensonar.client.
+The service has no authentication, so neither has this page: keep it on the vehicle network.
+"""
+import json
+import os
+import shutil
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+
+from . import __version__
+from .client import Client, ServerError
+
+COMMANDS = {"status", "discover", "connect", "disconnect", "heads", "range", "gain", "tvg", "start", "stop",
+            "record", "stop_record", "mark"}
+RECORDINGS = (".son", ".aris", ".csv")
+SERVICE = {"name": "opensonar", "description": "Imaging sonar acquisition and recording", "icon": "mdi-radar",
+           "company": "opensonar", "version": __version__, "webpage": "https://github.com/HenriqueReichow/OpenSonar",
+           "api": "", "works_in_relative_paths": True}
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>opensonar</title><style>
+:root{--bg:#06141c;--panel:#0b2330;--line:#1d4a5c;--text:#d7eef2;--dim:#7fa6b0;--teal:#2ec4b6;--coral:#ff6b5b}
+body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px}h1{font-size:20px;color:var(--teal);letter-spacing:.1em}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px;margin:12px 0}
+h2{font-size:12px;letter-spacing:.12em;color:var(--dim);margin:0 0 8px}
+input,button{font:inherit;background:#04101a;color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+button{background:linear-gradient(#1d4a5c,#0f3040);cursor:pointer}button.go{border-color:var(--teal)}
+button.rec{border-color:var(--coral)}input[type=number]{width:70px}label{margin-right:12px}
+pre{white-space:pre-wrap;margin:0;color:var(--dim);font-size:13px}a{color:var(--teal)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}#err{color:var(--coral)}
+</style></head><body><main><h1>OPENSONAR</h1>
+<section><h2>SONAR</h2><div class="row"><input id="ip" placeholder="IP, e.g. 192.168.1.45">
+<label><input type="checkbox" id="aris"> .aris family</label>
+<button class="go" onclick="connect()">Connect</button><button onclick="cmd('disconnect')">Disconnect</button></div></section>
+<section><h2>PINGING</h2><div id="heads" class="row"></div><div class="row" style="margin-top:8px">
+range (m) <input type="number" id="range" step="0.5"><button onclick="setRange()">Set</button>
+<button class="go" onclick="start()">Start</button><button onclick="cmd('stop')">Stop</button></div></section>
+<section><h2>RECORDING</h2><div class="row"><input id="name" placeholder="file name (default: UTC time)">
+<button class="rec" onclick="record()">Record</button><button onclick="cmd('stop_record')">Stop recording</button>
+<input id="mark" placeholder="note"><button onclick="cmd('mark',{text:$('mark').value})">Mark</button></div></section>
+<section><h2>STATUS</h2><div id="err"></div><pre id="status"></pre></section>
+<section><h2>RECORDINGS</h2><div id="files"></div></section></main><script>
+const $=id=>document.getElementById(id);
+async function cmd(c,args){const r=await fetch('api/'+c,{method:'POST',body:JSON.stringify(args||{})});
+ const j=await r.json();$('err').textContent=j.ok?'':j.error;if(c=='connect'||c=='heads')showHeads(j);refresh();return j}
+function showHeads(j){if(!j.heads)return;$('heads').innerHTML=j.heads.map(h=>
+ `<label><input type="checkbox" value="${h.index}" ${h.index==0?'checked':''}> ${h.index} ${h.model||''} ${h.center_freq?Math.round(h.center_freq/1000)+' kHz':''}</label>`).join('')}
+function heads(){return [...document.querySelectorAll('#heads input:checked')].map(e=>+e.value)}
+function connect(){cmd('connect',$('aris').checked?{source:$('ip').value||null,family:'aris'}:{source:$('ip').value||null})}
+function start(){cmd('start',{heads:heads().length?heads():[0]})}
+function setRange(){for(const h of heads())cmd('range',{head:h,stop:+$('range').value})}
+function record(){const n=$('name').value||new Date().toISOString().replace(/[-:]/g,'').slice(0,15)+'Z';cmd('record',{path:n})}
+async function refresh(){try{const s=await (await fetch('api/status')).json();
+ $('status').textContent=`connected: ${s.connected?s.source+' (serial '+s.serial+')':'no'}\\npinging: ${s.running?'heads '+s.heads:'no'}`+
+ `\\nrecording: ${s.record?s.record.path+' - '+s.record.pings+' pings, '+(s.record.bytes/1e6).toFixed(1)+' MB, '+s.record.elapsed.toFixed(0)+' s':'no'}`+
+ (s.error?'\\nerror: '+s.error:'')+(s.warning?'\\nwarning: '+s.warning:'');
+ const f=await (await fetch('files')).json();$('files').innerHTML=f.map(x=>
+ `<div><a href="files/${encodeURIComponent(x.name)}">${x.name}</a> ${(x.bytes/1e6).toFixed(1)} MB</div>`).join('')||'none'}
+ catch(e){$('status').textContent='no answer: '+e}}
+refresh();setInterval(refresh,2000);cmd('heads');
+</script></body></html>"""
+
+
+def handler(service, data_dir):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, kind="application/json"):
+            body = body if isinstance(body, bytes) else json.dumps(body, default=str).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _call(self, cmd, args):
+            if cmd not in COMMANDS:
+                return 404, {"ok": False, "error": f"unknown command {cmd!r}"}
+            try:
+                with Client(service, timeout=5.0) as c:
+                    return 200, {"ok": True, **c.call(cmd, **args)}
+            except ServerError as e:
+                return 200, {"ok": False, "error": str(e)}
+
+        def do_GET(self):
+            path = unquote(self.path.split("?")[0])
+            if path in ("/", "/index.html"):
+                self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            elif path == "/register_service":
+                self._send(200, SERVICE)
+            elif path == "/api/status":
+                self._send(*self._call("status", {}))
+            elif path == "/files":
+                names = sorted(n for n in os.listdir(data_dir) if n.lower().endswith(RECORDINGS))
+                self._send(200, [{"name": n, "bytes": os.path.getsize(os.path.join(data_dir, n))} for n in names])
+            elif path.startswith("/files/") and os.sep not in path[7:] and path[7:] not in ("", ".", ".."):
+                full = os.path.join(data_dir, path[7:])
+                if not os.path.isfile(full):
+                    return self._send(404, {"error": "no such file"})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(os.path.getsize(full)))
+                self.send_header("Content-Disposition", f'attachment; filename="{path[7:]}"')
+                self.end_headers()
+                with open(full, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = self.path.split("?")[0]
+            if not path.startswith("/api/"):
+                return self._send(404, {"error": "not found"})
+            try:
+                args = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:
+                return self._send(400, {"ok": False, "error": "body is not JSON"})
+            if path[5:] == "record":                       # recordings always go into the data folder
+                args["path"] = os.path.join(data_dir, os.path.basename(str(args.get("path", ""))) or "recording")
+            self._send(*self._call(path[5:], args))
+    return Handler
+
+
+def run(port=9450, bind="0.0.0.0", service="tcp://127.0.0.1:4545", data_dir=".", out=print):
+    data_dir = os.path.abspath(data_dir)
+    os.makedirs(data_dir, exist_ok=True)
+    httpd = ThreadingHTTPServer((bind, port), handler(service, data_dir))
+    out(f"opensonar web: http://{bind}:{httpd.server_port}/ (service {service}, recordings in {data_dir})")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()

@@ -1,0 +1,17 @@
+[Unit]
+Description=opensonar headless recording (records every ping from boot)
+Documentation=https://github.com/HenriqueReichow/OpenSonar/blob/master/docs/EMBEDDED.md
+After=network-online.target
+Wants=network-online.target
+Conflicts=opensonar-server.service
+
+[Service]
+EnvironmentFile=-/etc/default/opensonar-record
+ExecStart=/opt/opensonar/bin/opensonar record $OPENSONAR_SOURCE $OPENSONAR_OUT $OPENSONAR_ARGS
+StateDirectory=opensonar
+WorkingDirectory=/var/lib/opensonar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
