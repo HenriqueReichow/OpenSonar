@@ -8,11 +8,15 @@
   range/gain/TVG, pings (plain, I/Q, compressed), clock correction.
 - **Emulator** (`tools/sonar_emulator.py`): the driver renders images identical to the source `.son`.
 - **API** (`sdk.py`, `API.md`): `opensonar.open(source)` for `.son`, `ip[:port]` or discovery.
-- **Writing** (`writer.py`): rev 14 `.son`.
+- **Writing** (`writer.py`): rev 14 `.son`; the index is saved every 10 s while recording, so a file that
+  is never closed (power cut, `kill -9`) still opens up to the last save.
 - **Viewer** (`viewer.py`, `process.py`) and **CLI** (`export`, `live`, `discover`, `server`, `ctl`,
   `gui`, `network`).
 - **Service** (`server.py`, `client.py`, `SERVER.md`): ZeroMQ REP 4545 / PUB 4546, recording,
   `opensonar ctl`, `examples/subscriber.py`.
+- **Embedded use** (`EMBEDDED.md`): install without the GUI (`packaging/install-embedded.sh`, checked on
+  arm64 Debian), `opensonar record` with split files and a boot unit, `opensonar web`, `gui --host`, and a
+  BlueOS extension image (`blueos/`, arm64 under emulation). Not yet on a real Raspberry Pi or BlueOS.
 - **GUI** (`gui.py`, `display.py`, `GUI.md`, `DISPLAY.md`): discovery, connection, playback, heads side
   by side, settings, colour mapping, cursor/ruler, recording in several formats, event marks.
 - **Formats**: `.son`, MP4, NPY, NPZ, PNG, TIFF with `index.csv`.
@@ -38,7 +42,10 @@
   export and ROS 2 (`BeamFrame` topic, optional simulator imaging-sonar output) work with every family.
 - **Network profile**: 192.168.1.10/24 + 169.254.10.10/16 on the same card; ufw rules for UDP 56124
   and 56125 when ufw is active.
-- **Tests**: 124 + 1 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Review 2026-12-14**: every recording of every format opens (first and last ping, XY and R-Theta);
+  export to every output format; GUI playback of every format; ROS 2 node with every file format, the
+  P900 and .aris emulators and a real two-head recording; packages in clean Ubuntu 22.04 and 24.04.
+- **Tests**: 144 + 1 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two

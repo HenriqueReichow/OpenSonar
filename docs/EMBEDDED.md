@@ -30,11 +30,13 @@ opensonar record 192.168.1.45 /mnt/ssd/ --head 0 --head 1 --range 30 --split 10
 
 - `OUT` is a file name (`.son`, or `.aris` for that family, is added) or a folder ending in `/`, where the
   file is named by the UTC start time.
-- `--split MIN` starts a new numbered file (`_000`, `_001`, …) every MIN minutes, so a power cut loses at
-  most the last part.
+- `--split MIN` starts a new numbered file (`_000`, `_001`, …) every MIN minutes.
+- A power cut or a killed process does not ruin the file: the `.son` index is saved every 10 s while
+  recording, so the file opens with the pings up to the last save; `.aris` files are read frame by frame
+  anyway. Checked with `kill -9` in the middle of a recording, for both.
 - `--duration S` and `--pings N` stop it; so do Ctrl+C and SIGTERM (`systemctl stop`), which close the
   file properly.
-- `--aris` for a sonar of the .aris family.
+- `--aris` for a sonar of the .aris family (`--system-type N` if its beacon is not heard).
 
 To record every time the computer starts, set the sonar IP and options in `/etc/default/opensonar-record`,
 then `sudo systemctl enable --now opensonar-record`. If the sonar is not on the network yet, it tries
