@@ -10,6 +10,7 @@ produces, so `opensonar.image` renders them unchanged.
 """
 import socket
 import struct
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -244,10 +245,11 @@ def _local_ips():
         pass
     try:
         import fcntl
+        siocgifaddr = 0xC0206921 if sys.platform == "darwin" else 0x8915    # ifreq: same address offset on both
         for _, name in socket.if_nameindex():
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))   # SIOCGIFADDR
+                r = fcntl.ioctl(s.fileno(), siocgifaddr, struct.pack("256s", name[:15].encode()))
                 ips.add(socket.inet_ntoa(r[20:24]))
             except OSError:
                 pass

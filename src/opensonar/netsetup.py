@@ -10,6 +10,7 @@ the current user, which NetworkManager also allows without a password in a local
 """
 import shutil
 import subprocess
+import sys
 
 PROFILE = "opensonar-net"
 ADDRESSES = ("192.168.1.10/24", "169.254.10.10/16")
@@ -22,6 +23,9 @@ class NetSetupError(Exception):
 
 
 def _nmcli(*args, timeout=20):
+    if sys.platform == "darwin":
+        raise NetSetupError("on macOS set the IP by hand: System Settings > Network > the wired card > "
+                            "Details > TCP/IP > Manually, 192.168.1.10, mask 255.255.255.0")
     if shutil.which("nmcli") is None:
         raise NetSetupError("NetworkManager (nmcli) is not available")
     r = subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout)
