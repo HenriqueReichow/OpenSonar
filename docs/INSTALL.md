@@ -140,3 +140,22 @@ The .deb installed with `sudo apt install`, then:
 | **Configure sonar network** activates `opensonar-net` **without a password** (polkit) | ✅ |
 | the sonar answers at 192.168.1.45 | ✅ |
 | discover, connect, show the fan and record | ✅ |
+
+## 4. macOS
+
+No package: install from source with pip (Python 3.9 or newer, e.g. from python.org or `brew install python`).
+```sh
+git clone https://github.com/HenriqueReichow/OpenSonar.git && cd OpenSonar
+python3 -m venv .venv && source .venv/bin/activate
+pip install ".[gui,viewer]"
+opensonar                          # the GUI; every other command works as on Linux
+```
+- **Network**: **Configure sonar network** is Linux only. Set the IP by hand once: System Settings →
+  Network → the wired card (USB/Thunderbolt adapter) → Details → TCP/IP → Configure IPv4: Manually,
+  `192.168.1.10`, mask `255.255.255.0`, no router. For the `.aris` family, leave it on DHCP: it falls
+  back to a link-local 169.254.x.x address.
+- **Firewall**: if it is on, allow incoming connections for Python when macOS asks, or the frames
+  (UDP 56124/56125) never arrive.
+- No service at boot (no systemd); start `opensonar server` by hand when needed.
+- The test suite runs on macOS in the CI (`.github/workflows/tests.yml`); live acquisition with a real
+  sonar on a Mac was not tested yet.

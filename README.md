@@ -124,7 +124,8 @@ network with one click and no password. Details, the service, uninstalling and b
 
 ### From source (development)
 
-Requires Python 3.9 or newer (Linux; the network part was tested on Ubuntu).
+Requires Python 3.9 or newer, on Linux or macOS (the network part was tested on Ubuntu; the test suite
+runs on Ubuntu and macOS, see [`docs/INSTALL.md`](docs/INSTALL.md#4-macos)).
 
 ```sh
 git clone https://github.com/HenriqueReichow/OpenSonar.git
