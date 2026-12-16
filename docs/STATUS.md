@@ -1,4 +1,4 @@
-# Current status (v4.2.1)
+# Current status (v4.2.2)
 
 ## Done
 - **`.son` reader** (`son.py`): revisions 7, 10, 13 and 14 (`SON_FORMAT.md`).
@@ -16,7 +16,8 @@
   `opensonar ctl`, `examples/subscriber.py`.
 - **Embedded use** (`EMBEDDED.md`): install without the GUI (`packaging/install-embedded.sh`, checked on
   arm64 Debian), `opensonar record` with split files and a boot unit, `opensonar web`, `gui --host`, and a
-  BlueOS extension image (`blueos/`, arm64 under emulation). Not yet on a real Raspberry Pi or BlueOS.
+  BlueOS extension image (`blueos/`, arm64 under emulation). On a real Raspberry Pi 4 (2026-12-16): offline
+  install, boot units, a live P900/M900 forwarded to the topside `gui --host` over Ethernet. Not yet on BlueOS.
 - **GUI** (`gui.py`, `display.py`, `GUI.md`, `DISPLAY.md`): discovery, connection, playback, heads side
   by side, settings, colour mapping, cursor/ruler, recording in several formats, event marks.
 - **Formats**: `.son`, MP4, NPY, NPZ, PNG, TIFF with `index.csv`.

@@ -1,6 +1,31 @@
-# OpenSonar
+<p align="center">
+  <img src="packaging/opensonar.svg" width="128" alt="OpenSonar icon">
+</p>
 
-**Open software for imaging sonars on Linux (P900/M900 live and `.son`; `.aris` live and recorded;
+<h1 align="center">OpenSonar</h1>
+
+<p align="center"><b>Open software for imaging sonars: acquisition, recording, playback and sharing of the pings</b></p>
+
+<p align="center">
+  <a href="https://github.com/HenriqueReichow/OpenSonar/releases"><img alt="Release" src="https://img.shields.io/github/v/release/HenriqueReichow/OpenSonar?color=2ec4b6"></a>
+  <a href="https://github.com/HenriqueReichow/OpenSonar/actions/workflows/tests.yml"><img alt="Tests" src="https://github.com/HenriqueReichow/OpenSonar/actions/workflows/tests.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Python 3.9+" src="https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white">
+  <img alt="Linux" src="https://img.shields.io/badge/Linux-supported-FCC624?logo=linux&logoColor=black">
+  <img alt="macOS" src="https://img.shields.io/badge/macOS-supported-000000?logo=apple&logoColor=white">
+  <img alt="Raspberry Pi" src="https://img.shields.io/badge/Raspberry%20Pi-tested-A22846?logo=raspberrypi&logoColor=white">
+  <a href="ros2/README.md"><img alt="ROS 2 Humble" src="https://img.shields.io/badge/ROS%202-Humble-22314E?logo=ros&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.linkedin.com/in/luis-henrique-kiekhofel-reichow-2135342a4/"><img alt="LinkedIn" src="https://img.shields.io/badge/LinkedIn-Luis%20Henrique%20Reichow-0A66C2?logo=linkedin&logoColor=white"></a>
+  <a href="https://busca-cv-lattes.cnpq.br/curriculo/1008558661728683"><img alt="Lattes" src="https://img.shields.io/badge/Lattes-CV-00796B"></a>
+  <a href="https://orcid.org/0009-0008-0699-7610"><img alt="ORCID" src="https://img.shields.io/badge/ORCID-0009--0008--0699--7610-A6CE39?logo=orcid&logoColor=white"></a>
+</p>
+
+---
+
+**Open software for imaging sonars on Linux and macOS (P900/M900 live and `.son`; `.aris` live and recorded;
 `.ddf` recorded): a graphical interface to operate the sonar and record its data, a service that shares
 the pings with other programs (ROV, ROS 2, C++, Unity, a digital twin), and a Python SDK for recordings
 and images. No Windows and no closed library.**
@@ -102,16 +127,16 @@ P900/M900 models checked:
 Download the .deb or the AppImage from the
 [Releases page](https://github.com/HenriqueReichow/OpenSonar/releases), then:
 ```sh
-sudo apt install ./opensonar_4.2.1_amd64.deb      # Ubuntu 22.04 / 24.04: menu entry, `opensonar` command,
+sudo apt install ./opensonar_4.2.2_amd64.deb      # Ubuntu 22.04 / 24.04: menu entry, `opensonar` command,
                                                  # sonar network profile, optional systemd service
-./opensonar-4.2.1-x86_64.AppImage                  # or: any Linux, no installation
+./opensonar-4.2.2-x86_64.AppImage                  # or: any Linux, no installation
 ```
 Or build them locally (~5 min, needs internet); they land in `dist/`:
 ```sh
 sudo apt install fakeroot curl
 sh packaging/build.sh
-sudo apt install ./dist/opensonar_4.2.1_amd64.deb
-./dist/opensonar-4.2.1-x86_64.AppImage             # or the AppImage
+sudo apt install ./dist/opensonar_4.2.2_amd64.deb
+./dist/opensonar-4.2.2-x86_64.AppImage             # or the AppImage
 ```
 Python and every dependency are bundled. The .deb also creates the **opensonar-net** network profile
 (192.168.1.10/24 + 169.254.10.10/16 on the wired card), so the GUI's **Configure sonar network** button sets up the
@@ -120,7 +145,17 @@ network with one click and no password. Details, the service, uninstalling and b
 
 ### Raspberry Pi / embedded (no graphical interface)
 `sudo sh packaging/install-embedded.sh` from a clone of the repository, or the BlueOS extension:
-[`docs/EMBEDDED.md`](docs/EMBEDDED.md).
+[`docs/EMBEDDED.md`](docs/EMBEDDED.md). On a ROV the vehicle computer only forwards the sonar's raw pings
+through the tether, and the topside computer makes and shows the images:
+```sh
+opensonar server --bind 0.0.0.0                  # on the vehicle (or its boot unit)
+opensonar gui --host <vehicle IP>                # on the topside: images made here (~17/s from a Pi 4)
+opensonar gui --host <vehicle IP> --server-images  # images made on the vehicle (a Pi 4 makes ~1.6/s)
+```
+
+### macOS
+`pip install ".[gui,viewer]"` from a clone (no package yet); set the wired card's IP by hand:
+[`docs/INSTALL.md`](docs/INSTALL.md#4-macos).
 
 ### From source (development)
 
