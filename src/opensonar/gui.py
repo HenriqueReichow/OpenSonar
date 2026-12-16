@@ -62,10 +62,13 @@ def qimage_rgb(qimage):
 class Service:
     """Finds the opensonar service, or starts it as a child process."""
 
-    def __init__(self, host="127.0.0.1", rep_port=REP_PORT, pub_port=PUB_PORT, spawn=True, wait=15.0):
+    def __init__(self, host="127.0.0.1", rep_port=REP_PORT, pub_port=PUB_PORT, spawn=True, wait=15.0,
+                 local_images=None):
         self.rep = f"tcp://{host}:{rep_port}"
         self.pub = f"tcp://{host}:{pub_port}"
         self.remote = host not in ("127.0.0.1", "localhost")
+        # a remote service (a vehicle computer) only forwards the raw pings and the images are made here
+        self.local_images = self.remote if local_images is None else local_images
         self.process = None
         self.client = Client(self.rep, timeout=1.0)
         if not self._alive():
@@ -368,6 +371,8 @@ def build(service=None, settings=None):
             self.maps = display.colormaps(self.cmap_folders)
             self.sub = None
             self.received, self.lost, self._last_seq, self._last_msg = 0, 0, None, None
+            self.local_images = service.local_images
+            self._configs = {}                   # head → (config_id, HeadConfig) for the images made here
             self._rate = []
             self.status = {}
             self.recording, self.video = None, None      # (base path, formats), MP4 writer
@@ -909,7 +914,7 @@ def build(service=None, settings=None):
                 return
             self._ensure_sub()
             speed = None if self.info["live"] else self.speed.currentData()
-            if self._call(self.c.start, heads, True, self.smooth.isChecked(), speed) is None:
+            if self._call(self.c.start, heads, not self.local_images, self.smooth.isChecked(), speed) is None:
                 self._close_sub()
                 return
             self._rate = []
@@ -945,7 +950,7 @@ def build(service=None, settings=None):
             self._ensure_sub()
             self.btn_play.setChecked(False)
             self.btn_play.setText("▶")
-            self._call(self.c.step, delta, True, self.smooth.isChecked(), quiet=True)
+            self._call(self.c.step, delta, not self.local_images, self.smooth.isChecked(), quiet=True)
             self.refresh_status()
 
         def goto(self, index):
@@ -955,7 +960,7 @@ def build(service=None, settings=None):
             if self._call(self.c.seek, index) is None:
                 return
             if not self.status.get("running"):
-                self._call(self.c.step, 1, True, self.smooth.isChecked(), quiet=True)   # show that ping
+                self._call(self.c.step, 1, not self.local_images, self.smooth.isChecked(), quiet=True)   # show that ping
             self.refresh_status()
 
         # --- receiving ---
@@ -978,6 +983,8 @@ def build(service=None, settings=None):
                 self._last_msg = m
             for h, m in latest.items():
                 v = self.views.get(h)
+                if v is not None and m.image is None and self.local_images:
+                    self._make_image(h, m)
                 if v is not None and m.image is not None:
                     v.show_ping(m, self.mappers[h])
             m = latest.get(self.ctl_head.currentData())
@@ -991,6 +998,25 @@ def build(service=None, settings=None):
                 self.status_lost.setStyleSheet(f"color: {theme.CORAL}" if self.lost else "")
             if self._last_msg is not None:
                 self.status_utc.setText("UTC " + self._last_msg.meta["utc"][11:23])
+
+        def _make_image(self, h, m):
+            """XY image of a raw ping made here (remote service); a head without a configuration (frames)
+            turns the images of the service back on."""
+            from .frame import render
+            from .server import _lite
+            from .son import config_from_dict
+            cid = m.meta.get("config_id")
+            if self._configs.get(h, (None,))[0] != cid:
+                d = self._call(self.c.config, h, quiet=True)
+                if not d:
+                    return
+                if "pulse" not in d[0]:
+                    self.local_images = False
+                    self._call(self.c.image, True, self.smooth.isChecked())
+                    return
+                self._configs[h] = (cid, config_from_dict(d[0]))
+            img, geo = render(self._configs[h][1], m.ping, "xy", self.smooth.isChecked(), crop=True)
+            m.image, m.meta["image"] = img, _lite("xy", geo)
 
         @staticmethod
         def link_message(link):
@@ -1243,7 +1269,7 @@ def build(service=None, settings=None):
                 v.redraw(self.mappers[h])
 
         def _smooth_changed(self, on):
-            if self.info is not None:
+            if self.info is not None and not self.local_images:
                 self._call(self.c.image, True, bool(on))
 
         def _grid_changed(self, on):
@@ -1285,16 +1311,17 @@ def build(service=None, settings=None):
     return MainWindow(service or Service(), settings)
 
 
-def main(argv=None, host=None):
+def main(argv=None, host=None, server_images=False):
     """host: the machine running `opensonar server --bind 0.0.0.0` (e.g. the vehicle); None = this one,
-    starting the service if needed."""
+    starting the service if needed. server_images: the remote service makes the images (by default it only
+    forwards the raw pings and they are made here)."""
     QtCore, _, QtWidgets = _qt()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv if argv is None else argv)
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
     theme.apply(app)
     try:
-        service = Service() if host is None else Service(host, spawn=False)
+        service = Service() if host is None else Service(host, spawn=False, local_images=not server_images)
     except ServerError as e:
         QtWidgets.QMessageBox.critical(None, "opensonar", str(e))
         return 1
