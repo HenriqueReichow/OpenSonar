@@ -1,6 +1,6 @@
 # BlueOS extension: the opensonar service and its web page, recordings in /usr/blueos/extensions/opensonar.
 # Build from the repository root (docs/EMBEDDED.md):
-#   docker buildx build --platform linux/arm64,linux/arm/v7 -f blueos/Dockerfile -t USER/blueos-opensonar:4.2.1 --push .
+#   docker buildx build --platform linux/arm64,linux/arm/v7 -f blueos/Dockerfile -t USER/blueos-opensonar:4.2.2 --push .
 FROM python:3.11-slim-bookworm
 
 COPY pyproject.toml README.md /src/
@@ -11,7 +11,7 @@ COPY blueos/entrypoint.sh /entrypoint.sh
 WORKDIR /data
 EXPOSE 9450 4545 4546
 
-LABEL version="4.2.1"
+LABEL version="4.2.2"
 LABEL type="device-integration"
 LABEL tags='["sonar", "imaging-sonar", "recording", "data-collection"]'
 LABEL authors='[{"name": "Henrique Reichow", "email": "reichowhenrique@gmail.com"}]'

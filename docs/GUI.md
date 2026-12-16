@@ -60,6 +60,9 @@ The sonar answers about 40 s after power-on.
 - If a service was already running (for example `opensonar server` started by a script or a ROS node),
   the window uses it and **leaves it running** on close. The status bar shows "(external service)".
 - Several programs can watch the same sonar at once: the service publishes every ping to all of them.
+- `opensonar gui --host <IP>` uses the service of another machine (a vehicle computer). That machine
+  only forwards the raw pings and this one makes the images; `--server-images` makes them there instead
+  (slow on a Raspberry Pi). Recordings are written on that machine ([`EMBEDDED.md`](EMBEDDED.md)).
 
 ## Connection
 | Control | What it does |
