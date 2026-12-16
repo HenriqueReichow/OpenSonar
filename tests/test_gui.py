@@ -450,3 +450,38 @@ def test_aris_no_frames_warning_and_busy_in_discovery(qtbot, window):
             assert w.status_link.text() == ""
         finally:
             emu.stop()
+
+
+def _local_window(qtbot, server, d):
+    settings = QtCore.QSettings(os.path.join(d, "gui.ini"), QtCore.QSettings.IniFormat)
+    w = build(Service(rep_port=server.rep_port, pub_port=server.pub_port, spawn=False, local_images=True),
+              settings)
+    qtbot.addWidget(w)
+    return w
+
+
+@needs_file
+def test_remote_service_forwards_raw_pings_and_images_are_made_here(qtbot, server, tmp_path):
+    from opensonar.frame import render
+    from opensonar.son import config_from_dict
+    w = _local_window(qtbot, server, str(tmp_path))
+    w.connect_to(FILE)
+    w.btn_start.click()
+    img, im, msg = _wait_image(qtbot, w.views[0])
+    st = w.c.status()
+    assert st["image"] is False                                 # the service makes no image
+    cfg = config_from_dict(w.c.config(0)[0])
+    full, _ = render(cfg, msg.ping, "xy", True, crop=True)
+    assert img.shape[0] <= full.shape[0] and img.any()          # the fan cropped to the ping range
+    w.btn_stop.click()
+    w.close()
+
+
+def test_frame_heads_turn_the_service_images_back_on(qtbot, server, tmp_path):
+    w = _local_window(qtbot, server, str(tmp_path))
+    w.connect_to(_aris_file(str(tmp_path)))
+    w.btn_start.click()
+    assert _wait_image(qtbot, w.views[0]) is not None
+    assert w.local_images is False and w.c.status()["image"] is True
+    w.btn_stop.click()
+    w.close()
