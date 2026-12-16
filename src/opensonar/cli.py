@@ -284,6 +284,9 @@ def main(argv=None):
     sv.add_argument("--record", metavar="FILE.son", help="record every ping from the start (with SOURCE)")
     gu = sub.add_parser("gui", help="graphical interface (starts the service by itself if needed)")
     gu.add_argument("--host", help="use the service of another machine (started there with --bind 0.0.0.0)")
+    gu.add_argument("--server-images", action="store_true",
+                    help="with --host: the other machine makes the images (default: it only forwards the raw "
+                         "pings and this computer makes them)")
     sub.add_parser("network", help="activate the opensonar-net network profile (192.168.1.10/24 + 169.254.10.10/16 on the wired card)")
     wb = sub.add_parser("web", help="web page to run the service from a browser (embedded computers, BlueOS)")
     wb.add_argument("--port", type=int, default=9450, help="HTTP port (default: 9450)")
@@ -306,7 +309,7 @@ def main(argv=None):
             return 0
         if args.command == "gui":
             from .gui import main as gui_main
-            return gui_main(host=args.host)
+            return gui_main(host=args.host, server_images=args.server_images)
         if args.command == "server":
             from .server import run
             run(args.source, args.bind, args.rep_port, args.pub_port, args.head, args.image, args.record)
