@@ -56,8 +56,8 @@ Then, on the topside computer:
 
 - **graphical interface:** `opensonar gui --host <vehicle IP>`. Recordings are written on the vehicle,
   in the service's folder (`/var/lib/opensonar` for the systemd unit); MP4 video is made on the topside.
-  The vehicle only forwards the raw pings and the topside makes the images: a Raspberry Pi 4 makes
-  ~1.6 images/s, a desktop PC ~20. `--server-images` makes them on the vehicle instead.
+  The vehicle only forwards the raw pings and the topside makes the images (a Raspberry Pi 4 made
+  ~1.6 images/s with 4.2.2, before the faster image code; not measured again yet). `--server-images` makes them on the vehicle instead.
 - **web page:** `opensonar web --data /var/lib/opensonar` on the vehicle, then `http://<vehicle IP>:9450/`
   in a browser: connect, heads, range, start/stop, record, notes, and download of the recordings.
 - **scripts:** `opensonar ctl --address tcp://<vehicle IP>:4545 status`, or `opensonar.client` in Python

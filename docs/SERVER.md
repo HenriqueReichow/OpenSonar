@@ -137,9 +137,11 @@ ZeroMQ filters by **topic prefix**:
   whole topic (part 0) after receiving.
 
 ### Delivery
-- PUB drops messages for a subscriber that falls more than ~1000 messages behind (ZeroMQ high-water
-  mark). Use `seq` to detect it. The `.son` recording is not affected.
-- **Every ping is published**, in order. The XY image is rendered in a separate thread, only for the
+- PUB keeps at most **16 messages** per subscriber (ZeroMQ high-water mark, the same on the client side):
+  a subscriber that falls behind loses the older pings instead of showing them late. A live view only
+  needs the newest ping. A program that must have **every** ping (for example one that writes its own
+  file) has to keep up, or use the `record` command, which is not affected. Use `seq` to detect losses.
+- **Every ping is published**, in order. The XY image is rendered in the publishing thread (in-process NumPy), only for the
   newest queued ping of each head. If rendering cannot keep up (for example two long-range heads at full rate), the
   older pings go out without an image (`image` is null). The ping rate and the recording do not slow
   down.

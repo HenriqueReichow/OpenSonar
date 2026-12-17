@@ -104,8 +104,8 @@ def _xy_map(r, th, res):
     rows = int(np.ceil((y_hi - y_lo) / res)) + 1
     origin_col = int(np.rint(-x_lo / res))
     origin_row = int(np.rint(y_hi / res))
-    X = (np.arange(cols, dtype=np.float32) - origin_col)[None, :] * np.float32(res)
-    Y = (origin_row - np.arange(rows, dtype=np.float32))[:, None] * np.float32(res)
+    X = x_lo + res * np.arange(cols)[None, :]
+    Y = y_hi - res * np.arange(rows)[:, None]
     R = np.hypot(X, Y)
     T = np.arctan2(X, Y)
     ri = np.rint(np.interp(R, r, np.arange(len(r)), left=-1, right=-1)).astype(np.int32)
