@@ -16,7 +16,9 @@
 - **Service** (`server.py`, `client.py`, `SERVER.md`): ZeroMQ REP 4545 / PUB 4546, recording,
   `opensonar ctl`, `examples/subscriber.py`.
 - **Embedded use** (`EMBEDDED.md`): install without the GUI (`packaging/install-embedded.sh`, checked on
-  arm64 Debian), `opensonar record` with split files and a boot unit, `opensonar web`, `gui --host`, and a
+  arm64 Debian), `opensonar record` with split files and a boot unit, `opensonar web` with live MJPEG video
+  (`/stream.mjpg`, images made by the page from the raw pings) and its unit, `gui --host`, the ROS 2 node
+  in a container (`ros2/Dockerfile`, checked on x86 with the emulator and built for arm64), and a
   BlueOS extension image (`blueos/`, arm64 under emulation). On a real Raspberry Pi 4 (2026-12-16): offline
   install, boot units, a live P900/M900 forwarded to the topside `gui --host` over Ethernet. Not yet on BlueOS.
 - **GUI** (`gui.py`, `display.py`, `GUI.md`, `DISPLAY.md`): discovery, connection, playback, heads side
@@ -51,7 +53,7 @@
   vectorised delta codec, cached image tables (XY output unchanged, checked on every format), ping queues
   bounded to 16, GUI no longer waits on the service, web page input checks, malformed `.glf`/`.ddf`,
   ROS 2 stamps (`tests/test_hardening.py`).
-- **Tests**: 156 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Tests**: 157 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two

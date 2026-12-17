@@ -3,5 +3,8 @@
 !README.md
 !src
 !blueos
+!ros2/opensonar_msgs
+!ros2/opensonar_ros
 src/**/__pycache__
 src/*.egg-info
+ros2/**/__pycache__

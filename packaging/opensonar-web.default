@@ -1,0 +1,10 @@
+# Settings of opensonar-web.service (off by default):
+#   sudo systemctl enable --now opensonar-web
+# After a change: sudo systemctl restart opensonar-web
+# Page: http://<this computer>:9450/   Live video: http://<this computer>:9450/stream.mjpg?head=0
+# The page has no authentication: keep it on the vehicle network.
+
+# Other options of `opensonar web` (see `opensonar web --help`). Examples:
+#   --port 8080
+#   --service tcp://127.0.0.1:4545
+OPENSONAR_ARGS=""

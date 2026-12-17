@@ -4,6 +4,7 @@ GET  /                    the page
 GET  /register_service    BlueOS sidebar entry
 GET  /api/status          service status; POST /api/<command> with a JSON body runs that command
 GET  /files               recordings in the data folder; GET /files/<name> downloads one
+GET  /stream.mjpg         live MJPEG video of one head (?head=0&fps=10&width=800): browser, VLC, ground station
 
 Only the standard library; the commands go to the service (`opensonar server`) through opensonar.client.
 The service has no authentication, so neither has this page: keep it on the vehicle network.
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
 from . import __version__
+from .server import _lite
 from .client import Client, ServerError
 
 COMMANDS = {"status", "discover", "connect", "disconnect", "heads", "range", "gain", "tvg", "start", "stop",
@@ -49,6 +51,9 @@ range (m) <input type="number" id="range" step="0.5"><button onclick="setRange()
 <section><h2>RECORDING</h2><div class="row"><input id="name" placeholder="file name (default: UTC time)">
 <button class="rec" onclick="record()">Record</button><button onclick="cmd('stop_record')">Stop recording</button>
 <input id="mark" placeholder="note"><button onclick="cmd('mark',{text:$('mark').value})">Mark</button></div></section>
+<section><h2>LIVE</h2><img id="live" alt="no image yet: connect and start" style="max-width:100%;display:block;margin:auto">
+<div class="row" style="margin-top:8px">head <input type="number" id="lhead" value="0" min="0"><button onclick="live()">Show</button>
+<a href="stream.mjpg" id="vlc">stream link (VLC, ground station)</a></div></section>
 <section><h2>STATUS</h2><div id="err"></div><pre id="status"></pre></section>
 <section><h2>RECORDINGS</h2><div id="files"></div></section></main><script>
 const $=id=>document.getElementById(id);
@@ -70,6 +75,8 @@ async function refresh(){try{const s=await (await fetch('api/status')).json();
  if(!f.length){box.textContent='none'}else{for(const x of f){const d=document.createElement('div'),a=document.createElement('a');
  a.href='files/'+encodeURIComponent(x.name);a.textContent=x.name;d.append(a,` ${(x.bytes/1e6).toFixed(1)} MB`);box.append(d)}}}
  catch(e){$('status').textContent='no answer: '+e}}
+function live(){const u='stream.mjpg?head='+(+$('lhead').value||0);$('live').src=u;$('vlc').href=u}
+live();
 (async function loop(){await refresh();setTimeout(loop,2000)})();
 </script></body></html>"""
 
@@ -79,6 +86,26 @@ MAX_BODY_BYTES = 65536
 
 def _safe_filename(name):
     return re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(name)))
+
+
+BACKGROUND = (6, 20, 28)                   # where the fan has no data
+
+
+def fan_jpeg(img, im, range_stop, mapper, width, quality=75):
+    """u16 XY image of a ping → JPEG bytes of the colour-mapped fan, cropped to the ping range."""
+    import io
+    from PIL import Image
+    from .display import crop_fan
+    img, _ = crop_fan(img, im, range_stop)
+    rgba = mapper.map(img)
+    rgb = rgba[..., :3].copy()
+    rgb[rgba[..., 3] == 0] = BACKGROUND
+    pic = Image.fromarray(rgb)
+    if pic.width > width:
+        pic = pic.resize((width, max(1, round(pic.height * width / pic.width))), Image.BILINEAR)
+    buf = io.BytesIO()
+    pic.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
 
 
 def handler(service, data_dir):
@@ -113,10 +140,65 @@ def handler(service, data_dir):
             except Exception as e:  # noqa: BLE001 — e.g. zmq.ZMQError
                 return 502, {"ok": False, "error": str(e)}
 
+        def _stream(self, query):
+            """MJPEG of the newest ping of one head, at most `fps` frames/s. The images are made here from
+            the raw pings (the service keeps only acquiring); older pings are skipped, never queued."""
+            import time
+            from urllib.parse import parse_qs
+            from .client import Subscriber
+            from .display import ColorMapper, colormap
+            from .frame import render
+            from .son import config_from_dict
+            q = {k: v[0] for k, v in parse_qs(query).items()}
+            try:
+                head, fps, width = int(q.get("head", 0)), float(q.get("fps", 10)), int(q.get("width", 800))
+                with Client(service, timeout=5.0) as c:
+                    pub = f"{service.rsplit(':', 1)[0]}:{c.status()['pub_port']}"
+            except (ValueError, ServerError) as e:
+                return self._send(400 if isinstance(e, ValueError) else 502, {"error": str(e)})
+            period, width = 1.0 / min(max(fps, 0.2), 30.0), min(max(width, 64), 4096)
+            mapper, config = ColorMapper(colormap("Abyss")), (None, None)
+            sub = Subscriber(pub, head=head)
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            try:
+                while True:
+                    t0 = time.monotonic()
+                    m = sub.recv(timeout=5)
+                    if m is None:
+                        continue
+                    while (newer := sub.recv(timeout=0)) is not None:
+                        m = newer
+                    img, im = m.image, m.meta.get("image")
+                    if img is None:
+                        cid = m.meta.get("config_id")
+                        if config[0] != cid:
+                            with Client(service, timeout=5.0) as c:
+                                d = c.config(head)[0]
+                                if "pulse" not in d:                 # a head of frames: the service draws
+                                    c.image(True)
+                                    continue
+                            config = (cid, config_from_dict(d))
+                        img, geo = render(config[1], m.ping, "xy", True, crop=True)
+                        im = _lite("xy", geo)
+                    jpg = fan_jpeg(img, im, m.ping.range_stop, mapper, width)
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
+                                     + jpg + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(max(0.0, period - (time.monotonic() - t0)))
+            except (BrokenPipeError, ConnectionResetError, ServerError):
+                pass
+            finally:
+                sub.close()
+
         def do_GET(self):
             path = unquote(self.path.split("?")[0])
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            elif path == "/stream.mjpg":
+                self._stream(self.path.partition("?")[2])
             elif path == "/register_service":
                 self._send(200, SERVICE)
             elif path == "/api/status":
