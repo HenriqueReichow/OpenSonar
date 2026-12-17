@@ -72,7 +72,7 @@ def head_settings(cfg):
         struct.pack(">HB", b.get("u16_a", 0), b.get("u8_a", 0)),
         _s(cfg.model), _s(b.get("str_b", "0")),
         struct.pack(">ffff", b.get("f_a", 0.0), cfg.range_min, cfg.range_max, cfg.gain),
-        struct.pack(">HBB", int(round(cfg.tvg_slope * 1000)), b.get("u8_b", 0), b.get("u8_c", 0)),
+        struct.pack(">HBB", max(0, min(65535, int(round(cfg.tvg_slope * 1000)))), b.get("u8_b", 0), b.get("u8_c", 0)),
         struct.pack(">IIIH", b.get("u32_a", 0), b.get("u32_b", 0), cfg.center_freq, cfg.sound_speed),
         struct.pack(">5H", *bcdef[:5]), struct.pack(">I", b.get("u32_c", 0)),
         struct.pack(">4f", *f_bcde[:4]), _s(b.get("str_c", "")), _s(b.get("str_d", "")),
@@ -111,10 +111,16 @@ def configuration(heads, sonar_type=None, name="", serial="", firmware=0, fpga=0
     return b"".join(recs)
 
 
+_EMPTY_ZLIB = (np.frombuffer(zlib.compress(b"", level=1), np.uint8) ^ 0x4C).tobytes()
+_EMPTY_CHANNEL = struct.pack(">II", 0, len(_EMPTY_ZLIB)) + _EMPTY_ZLIB
+
+
 def _channel(samples):
     """n samples, n bytes, data XOR 0x4C over zlib (mode 2)."""
-    a = np.asarray(samples, np.uint16)
-    d = np.frombuffer(zlib.compress(a.astype("<u2").tobytes()), np.uint8) ^ 0x4C
+    a = np.ascontiguousarray(samples, "<u2")
+    if a.size == 0:
+        return _EMPTY_CHANNEL
+    d = np.frombuffer(zlib.compress(a, level=1), np.uint8) ^ 0x4C
     return struct.pack(">II", a.size, d.size) + d.tobytes()
 
 
@@ -146,12 +152,17 @@ class SonWriter:
         self.path = path
         self.n_heads = len(heads)
         self._f = open(path, "wb")
-        self._next_block = 1
-        self._f.write(b"\xcd" * BLOCK_SIZE)             # header: written at each checkpoint
-        self._pings = [[] for _ in heads]               # first block of each ping, per head
-        self._order = []                                # (ping order in the file, head, block)
-        self._cfg_block = self._write_chain(configuration(heads, sonar_type, name, serial, firmware, fpga))
-        self._checkpoint()
+        try:
+            self._next_block = 1
+            self._f.write(b"\xcd" * BLOCK_SIZE)         # header: written at each checkpoint
+            self._pings = [[] for _ in heads]           # first block of each ping, per head
+            self._order = []                            # (ping order in the file, head, block)
+            self._cfg_block = self._write_chain(configuration(heads, sonar_type, name, serial, firmware, fpga))
+            self._empty_indices = [(t, self._write_chain(struct.pack(">I", 0))) for t in (3, 4, 5)]
+            self._checkpoint()
+        except Exception:
+            self._f.close()
+            raise
 
     @classmethod
     def for_sonar(cls, path, sonar):
@@ -187,12 +198,13 @@ class SonWriter:
             self._checkpoint()
 
     def _checkpoint(self):
-        """Appends the indices and points the header at them; the file then opens with every ping so far."""
+        """Appends the indices, flushes them to disk, then points the header at them (crash-safe)."""
         idx1 = struct.pack(">I", self.n_heads) + b"".join(
             struct.pack(f">I{len(l)}I", len(l), *l) for l in self._pings)
         idx2 = struct.pack(">I", len(self._order)) + b"".join(struct.pack(">IHI", *e) for e in self._order)
-        indices = [(1, self._write_chain(idx1)), (2, self._write_chain(idx2))]
-        indices += [(t, self._write_chain(struct.pack(">I", 0))) for t in (3, 4, 5)]
+        indices = [(1, self._write_chain(idx1)), (2, self._write_chain(idx2))] + self._empty_indices
+        self._f.flush()
+        os.fsync(self._f.fileno())                      # persist index blocks before updating block 0
         hdr = (SIGNATURE + struct.pack(">H", 1) + bytes.fromhex("000000001000") + b"\xff" * 4 + bytes(4)
                + struct.pack(">HIH", REVISION, self._cfg_block, len(indices))
                + b"".join(struct.pack(">HI", t, b) for t, b in indices))
@@ -205,8 +217,10 @@ class SonWriter:
     def close(self):
         if self._f.closed:
             return
-        self._checkpoint()
-        self._f.close()
+        try:
+            self._checkpoint()
+        finally:
+            self._f.close()
 
     def __enter__(self):
         return self
@@ -218,11 +232,12 @@ class SonWriter:
 def copy_son(source, destination, pings=None):
     """Rewrites a .son as rev 14 (every head; `pings` = indices to copy, default all)."""
     son = SonFile(source)
+    ping_list = None if pings is None else list(pings)
     with SonWriter(destination, son.heads, son.sonar_type, son.name or "", son.serial or "",
                    son.firmware or 0, son.fpga) as w:
         for h in range(len(son.heads)):
-            for i in (range(son.n_pings(h)) if pings is None else pings):
-                if i < son.n_pings(h):
+            for i in (range(son.n_pings(h)) if ping_list is None else ping_list):
+                if 0 <= i < son.n_pings(h):
                     w.add(son.ping(i, h), h)
     return destination
 

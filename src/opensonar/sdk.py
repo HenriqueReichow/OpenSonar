@@ -206,13 +206,16 @@ class FileSonar(Sonar):
     def _n_pings(self, head):
         return self._son.n_pings(head)
 
-    def _ping(self, head, i):
+    def _ping(self, head, i, timeout=None):
         if not 0 <= i < self._son.n_pings(head):
             raise ApiError(f"ping {i} out of range 0..{self._son.n_pings(head) - 1}")
         return self._son.ping(i, head)
 
     def _adjust(self, head, what, value):
         raise ApiError(f"{what} can only be adjusted live; the file is read-only")
+
+    def close(self):
+        self._son.close()
 
 
 class LiveSonar(Sonar):
@@ -237,7 +240,7 @@ class LiveSonar(Sonar):
     def _n_pings(self, head):
         return None
 
-    def _ping(self, head, i):
+    def _ping(self, head, i, timeout=None):
         with self._lock:
             return self._net.ping(head)
 
@@ -308,7 +311,7 @@ class FrameFileSonar(Sonar):
     def _n_pings(self, head):
         return self._file.n_frames
 
-    def _ping(self, head, i):
+    def _ping(self, head, i, timeout=None):
         if not 0 <= i < self._file.n_frames:
             raise ApiError(f"ping {i} out of range 0..{self._file.n_frames - 1}")
         return self._file.frame(i)
@@ -451,12 +454,23 @@ class Stream:
 
     def _run(self):
         previous = None
+        streaming = hasattr(self.head.sonar, "link_status")
         try:
-            for p in self.head.pings():
+            while not self._stop.is_set():
+                if self.head.n_pings is not None and self.head._next >= self.head.n_pings:
+                    break
+                if streaming:
+                    try:
+                        p = self.head.ping(timeout=0.5)
+                    except NoPing:
+                        continue
+                else:
+                    p = self.head.ping()
                 if self._stop.is_set():
                     break
                 if self.real_time and previous is not None:
-                    time.sleep(max(0.0, min(p.timestamp - previous, 5.0)))
+                    if self._stop.wait(max(0.0, min(p.timestamp - previous, 5.0))):
+                        break
                 previous = p.timestamp
                 if self.on_ping:
                     self.on_ping(p)
@@ -482,10 +496,10 @@ class Stream:
         """Returns the most recent ping. only_new: wait for a ping that has not been handed out yet."""
         with self._new:
             if only_new:
-                end = None if timeout is None else time.time() + timeout
+                end = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
                 while self._latest is None and not self._stop.is_set():
-                    if not self._new.wait(None if end is None else max(0.0, end - time.time())):
-                        return None
+                    if not self._new.wait(None if end is None else max(0.0, end - time.monotonic())):
+                        break
             p, self._latest = self._latest, (None if only_new else self._latest)
             self._new.notify_all()
         if p is None and self.error:
@@ -501,6 +515,8 @@ class Stream:
 
     def stop(self):
         self._stop.set()
+        with self._new:
+            self._new.notify_all()
         self._thread.join(timeout=15)
 
     def __enter__(self):
