@@ -53,15 +53,24 @@ def index(d):
 
 def _image(d, o):
     """(end offset, fields, data offset, compressed size, number of beams) of the image record at o."""
+    img_hdr = struct.calcsize(IMAGE_FIELDS)
+    if o + HEADER + img_hdr > len(d):
+        raise GlfError(f"image record at byte {o}: truncated header")
     _, magic, ver, r0, r1, rc, b0, b1 = struct.unpack_from(IMAGE_FIELDS, d, o + HEADER)
     if magic != 0xEFEF or ver not in (2, 3):
         raise GlfError(f"image record at byte {o}: version {ver} is not read")
     if rc != 1:
         raise GlfError(f"image record at byte {o}: range compression {rc} is not read")
-    at = o + HEADER + struct.calcsize(IMAGE_FIELDS) + (2 if ver == 3 else 0)
+    if r1 <= r0 or b1 <= b0:
+        raise GlfError(f"image record at byte {o}: invalid range/beam bounds ({r0}..{r1}, {b0}..{b1})")
+    at = o + HEADER + img_hdr + (2 if ver == 3 else 0)
+    if at + 4 > len(d):
+        raise GlfError(f"image record at byte {o}: truncated payload size")
     size = struct.unpack_from("<I", d, at)[0]
     nb = b1 - b0
     end = at + 4 + size + nb * 8 + TAIL.size
+    if end <= o or end > len(d):
+        raise GlfError(f"image record at byte {o}: invalid record end {end} (len {len(d)})")
     tail = dict(zip(TAIL_FIELDS, TAIL.unpack_from(d, end - TAIL.size)))
     if tail["end"] != 0xDEDE:
         raise GlfError(f"image record at byte {o}: no end mark")
@@ -91,6 +100,8 @@ class GlfFile:
 
     def frame(self, i):
         """Frame i as an opensonar.frame.Frame."""
+        if not self._d:
+            raise GlfError("file is closed")
         if not 0 <= i < self.n_frames:
             raise GlfError(f"frame {i} out of range 0..{self.n_frames - 1}")
         o = self._index[i]
@@ -98,7 +109,12 @@ class GlfFile:
         if i == 0:
             self._tail0 = h
         n = h["range_end"] - h["range_start"]
-        img = np.frombuffer(zlib.decompress(self._d[at:at + size]), np.uint8).reshape(n, nb)
+        if h["sample_rate"] <= 0:
+            raise GlfError(f"frame {i}: invalid sample_rate {h['sample_rate']}")
+        try:
+            img = np.frombuffer(zlib.decompress(self._d[at:at + size]), np.uint8).reshape(n, nb)
+        except (zlib.error, ValueError) as e:
+            raise GlfError(f"frame {i}: corrupt image payload ({e})") from None
         angles = np.frombuffer(self._d, "<f8", nb, at + size)           # rad, beam 0 first, decreasing
         c = h["sound_speed"]
         ranges = (h["range_start"] + np.arange(n)) * c / (2 * h["sample_rate"])
@@ -108,3 +124,4 @@ class GlfFile:
 
     def close(self):
         self._d = b""
+        self.n_frames = 0

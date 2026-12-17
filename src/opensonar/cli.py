@@ -29,27 +29,27 @@ def export(path, out_dir, fmt="png", kind="xy", pings=None, out=print, head=0, p
         out(f"{done} ping(s) in a video in {out_dir}")
         return done
     from .sdk import open as open_sonar
-    sonar = open_sonar(path)
-    h = sonar.head(head)
-    os.makedirs(out_dir, exist_ok=True)
-    base = os.path.splitext(os.path.basename(path))[0]
-    ext = {"png": "png", "tiff": "tif", "npz": "npz", "npy": "npy"}[fmt]
-    n = h.n_pings
-    indices = list(range(n) if pings is None else pings)
-    suffix = f"_h{head}" if head else ""
-    done = 0
-    for i in indices:
-        if not 0 <= i < n:
-            raise SonError(f"ping {i} out of range 0..{n - 1}")
-        ping = h.ping(i)
-        img, geo = h.image(ping, kind)
-        target = os.path.join(out_dir, f"{base}{suffix}_{kind}_{i:05d}.{ext}")
-        _save(img, geo, kind, fmt, target, ping)
-        done += 1
-        if progress is not None and progress(done, len(indices)) is False:
-            break
-    out(f"{done} {kind} image(s) in {out_dir}")
-    return done
+    with open_sonar(path) as sonar:
+        h = sonar.head(head)
+        os.makedirs(out_dir, exist_ok=True)
+        base = os.path.splitext(os.path.basename(path))[0]
+        ext = {"png": "png", "tiff": "tif", "npz": "npz", "npy": "npy"}[fmt]
+        n = h.n_pings
+        indices = list(range(n) if pings is None else pings)
+        suffix = f"_h{head}" if head else ""
+        done = 0
+        for i in indices:
+            if not 0 <= i < n:
+                raise SonError(f"ping {i} out of range 0..{n - 1}")
+            ping = h.ping(i)
+            img, geo = h.image(ping, kind)
+            target = os.path.join(out_dir, f"{base}{suffix}_{kind}_{i:05d}.{ext}")
+            _save(img, geo, kind, fmt, target, ping)
+            done += 1
+            if progress is not None and progress(done, len(indices)) is False:
+                break
+        out(f"{done} {kind} image(s) in {out_dir}")
+        return done
 
 
 def _banner(s, out):
@@ -103,25 +103,26 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
             h.adjust_tvg(tvg)
         if npz:
             os.makedirs(npz, exist_ok=True)
-        writer = raw_writer(record, s)[0] if record else None
-        t0, k = time.time(), 0
+        writer, rec_path = raw_writer(record, s) if record else (None, None)
+        t0, k = time.monotonic(), 0
         try:
             for p in h.pings(n=n_pings):
                 if writer:
                     writer.add(p, head)
                 if npz:
-                    img, geo = h.image(p, "xy")
+                    img, geo = h.image(p, "xy", crop=True)
                     _save(img, geo, "xy", "npz", os.path.join(npz, f"ping_{k:05d}.npz"), p)
                 k += 1
+                dt = max(time.monotonic() - t0, 1e-6)
                 out(f"ping {p.number}: {p.range_start:.2f}–{p.range_stop:.2f} m, "
                     f"{p.signals[0].size if p.signals else p.n_samples} samples, "
-                    f"{k / (time.time() - t0):.1f} pings/s")
+                    f"{k / dt:.1f} pings/s")
         except KeyboardInterrupt:
             out("interrupted")
         finally:
             if writer:
                 writer.close()
-                out(f"{k} ping(s) recorded in {record}")
+                out(f"{k} ping(s) recorded in {rec_path}")
     return k
 
 
@@ -131,12 +132,16 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
     starting a new numbered file every `split` minutes. Stops on Ctrl+C, SIGTERM, `duration` s or `n_pings`.
     Returns the list of files written."""
     import signal
+    import threading
     from .sdk import NoPing, open as open_sonar
     from .writer import raw_writer
 
-    def stop(*_):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop)
+    if split is not None and split <= 0:
+        raise ValueError("--split must be > 0")
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
     if os.path.isdir(out_base) or out_base.endswith(os.sep):               # a folder: name by the UTC start time
         out_base = os.path.join(out_base, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     base = os.path.splitext(out_base)[0] if os.path.splitext(out_base)[1].lower() in (".son", ".aris") else out_base
@@ -159,18 +164,20 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
         streaming = hasattr(s, "link_status")
         if streaming:
             s.drop_queued()
-        t0 = opened = time.time()
+        t0 = opened = time.monotonic()
         last_report = t0
-        while (n_pings is None or k < n_pings) and (duration is None or time.time() - t0 < duration):
-            if writer is None or (split and time.time() - opened >= split * 60):
+        while (n_pings is None or k < n_pings) and (duration is None or time.monotonic() - t0 < duration):
+            if writer is None or (split and time.monotonic() - opened >= split * 60):
                 if writer is not None:
                     writer.close()
                     out(f"closed {files[-1]}")
                 writer, path = raw_writer(f"{base}_{len(files):03d}" if split else base, s)
                 files.append(path)
-                opened = time.time()
+                opened = time.monotonic()
                 out(f"recording to {path}")
             for i in heads:
+                if (n_pings is not None and k >= n_pings) or (duration is not None and time.monotonic() - t0 >= duration):
+                    break
                 h = s.head(i)
                 if h.n_pings is not None and h._next >= h.n_pings:
                     n_pings = k                                 # end of the file
@@ -181,15 +188,20 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
                     continue
                 writer.add(p, i)
                 k += 1
-            if time.time() - last_report >= 5:
-                last_report = time.time()
-                out(f"{k} ping(s), {k / (last_report - t0):.1f} pings/s")
+            now = time.monotonic()
+            if now - last_report >= 5:
+                last_report = now
+                out(f"{k} ping(s), {k / max(last_report - t0, 1e-6):.1f} pings/s")
     except KeyboardInterrupt:
         out("stopped")
     finally:
-        if writer is not None:
-            writer.close()
-        s.close()
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            s.close()
         out(f"{k} ping(s) recorded in {len(files)} file(s)")
     return files
 
@@ -201,13 +213,23 @@ CTL_USAGE = """commands:
   seek PING | step [DELTA] (files) | quit"""
 
 
+def _is_local_addr(address):
+    return any(h in address for h in ("127.0.0.1", "localhost", "[::1]"))
+
+
 def ctl(address, words, out=print):
     """`opensonar ctl`: one command to the service; prints the JSON reply."""
     from .client import Client
     if not words:
         raise ValueError("no command\n" + CTL_USAGE)
     cmd, a = words[0], words[1:]
-    num = [float(x) for x in a if x != "image"] if cmd in ("range", "gain", "tvg", "start") else []
+    if cmd == "start":
+        num = [float(x) for x in a if x != "image"]
+    elif cmd in ("range", "gain", "tvg"):
+        num = [float(x) for x in a]
+    else:
+        num = []
+    local = _is_local_addr(address)
     if cmd == "range" and len(num) in (2, 3):
         args = {"head": int(num[0]), "start": num[1] if len(num) == 3 else None, "stop": num[-1]}
     elif cmd in ("gain", "tvg") and len(num) == 2:
@@ -215,9 +237,9 @@ def ctl(address, words, out=print):
     elif cmd == "start":
         args = {"heads": [int(x) for x in num] or [0], "image": "image" in a}
     elif cmd == "record" and len(a) == 1:
-        args = {"path": os.path.abspath(a[0])}
+        args = {"path": os.path.abspath(a[0]) if local else a[0]}
     elif cmd == "connect" and len(a) <= 1:
-        args = {"source": (a[0] if not a or not os.path.exists(a[0]) else os.path.abspath(a[0])) if a else None}
+        args = {"source": (a[0] if not a or not local or not os.path.exists(a[0]) else os.path.abspath(a[0])) if a else None}
     elif cmd == "discover" and len(a) <= 1:
         args = {"timeout": float(a[0])} if a else {}
     elif cmd == "mark":
@@ -340,9 +362,16 @@ def main(argv=None):
                 ap.error("--range takes 1 or 2 values")
             live(args.source, args.head, args.range, args.gain, args.tvg, args.npz, args.pings,
                  not args.no_window, args.record)
+    except KeyboardInterrupt:
+        return 130
     except (OpenSonarError, OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    except Exception as e:  # noqa: BLE001 — e.g. zmq.ZMQError does not inherit OSError
+        if type(e).__module__.startswith("zmq"):
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        raise
     return 0
 
 

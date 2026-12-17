@@ -145,8 +145,8 @@ class RemoteHead:
         self.sonar, self.index, self.config = sonar, index, config
         self.model, self.limits = model, limits
 
-    def image(self, ping, kind="xy"):
-        return render(self.config, ping, kind)
+    def image(self, ping, kind="xy", smooth=True, crop=False):
+        return render(self.config, ping, kind, smooth, crop)
 
     def adjust_range(self, start, stop):
         self.sonar._conn.send(("range", float(start), float(stop)))
@@ -172,11 +172,17 @@ class RemoteSonar:
         self._proc = ctx.Process(target=_worker, args=(child, source, head, settings, record, npz, real_time),
                                  daemon=True)
         self._proc.start()
+        child.close()                                    # parent must not hold child pipe end open
         if not self._conn.poll(timeout):
             self.close()
             from .sdk import ApiError
             raise ApiError(f"the acquisition process did not answer within {timeout:.0f} s")
-        msg = self._conn.recv()
+        try:
+            msg = self._conn.recv()
+        except EOFError:
+            self.close()
+            from .sdk import ApiError
+            raise ApiError("the acquisition process exited before initializing") from None
         if msg[0] != "info":
             self.close()
             from .sdk import ApiError
@@ -193,22 +199,29 @@ class RemoteSonar:
 
     def close(self):
         """Asks the child to stop, waits for it to close the recording and ends it."""
-        if self._proc.is_alive():
-            try:
-                self._conn.send(("stop",))
-                end = time.time() + 30
-                while self._proc.is_alive() and time.time() < end:
-                    if self._conn.poll(0.2):
-                        msg = self._conn.recv()
-                        if hasattr(self, "_stream"):
-                            self._stream._handle(msg)
-                        if msg[0] == "closed":
-                            break
-            except (OSError, EOFError):
-                pass
-            self._proc.join(10)
+        try:
             if self._proc.is_alive():
-                self._proc.terminate()
+                try:
+                    self._conn.send(("stop",))
+                    end = time.monotonic() + 30
+                    while self._proc.is_alive() and time.monotonic() < end:
+                        if self._conn.poll(0.2):
+                            msg = self._conn.recv()
+                            if hasattr(self, "_stream"):
+                                self._stream._handle(msg)
+                            if msg[0] == "closed":
+                                break
+                except (OSError, EOFError):
+                    pass
+                self._proc.join(10)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+                    self._proc.join(5)
+        finally:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
 
     def __enter__(self):
         return self

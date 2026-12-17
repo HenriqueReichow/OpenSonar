@@ -8,6 +8,8 @@ produces, so `opensonar.image` renders them unchanged.
         s.adjust_range(0, 1.0, 20.0)
         img, geo = image.xy(s.heads[0], s.ping(0))
 """
+import ctypes
+import select
 import socket
 import struct
 import sys
@@ -21,6 +23,7 @@ from .son import HeadConfig, OpenSonarError, Ping, Transducer
 
 PORT = 1149
 DISCOVERY_GROUP = "224.192.45.34"
+MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 
 # message types (PROTOCOL.md §3.3)
 ECHO_REQ, ECHO_RES, SETTINGS_REQ, SETTINGS_UPDATE = 1, 2, 3, 4
@@ -84,25 +87,41 @@ def udp_envelope(counter, msg):
 
 def decompress(words, n):
     """Decodes the delta codec into n u16 samples (missing → 0x800; extra → cut)."""
+    if n < 0:
+        raise NetError(f"negative sample count: {n}")
     w = np.asarray(words, np.uint16)
-    out = np.empty(3 * len(w) + 1, np.uint16)
-    k, mode, base = 0, 0, 0
-    for v in w.tolist():
-        if not v & 0x8000:
-            m = (v >> 12) & 7
-            if m == 4 or m == 6:
-                mode, base = (5 if m == 4 else 7), (v & 0x1FFF) * 2
-            else:
-                out[k] = v
-                k += 1
-        elif mode == 5:
-            out[k:k + 3] = (base + (v & 31), base + (v >> 5 & 31), base + (v >> 10 & 31))
-            k += 3
-        elif mode == 7:
-            out[k:k + 2] = (base + (v & 0x7F), base + (v >> 8 & 0x7F))
-            k += 2
-        else:
-            raise NetError(f"delta word {v:#06x} without a mode")
+    if w.size == 0:
+        return np.full(n, 0x800, np.uint16)
+    is_delta = (w & 0x8000) != 0
+    m = (w >> 12) & 7
+    is_hdr = (~is_delta) & ((m == 4) | (m == 6))
+    is_lit = (~is_delta) & (~is_hdr)
+    last_hdr = np.maximum.accumulate(np.where(is_hdr, np.arange(w.size, dtype=np.int64), -1))
+    bad = is_delta & (last_hdr < 0)
+    if np.any(bad):
+        j = int(np.flatnonzero(bad)[0])
+        raise NetError(f"delta word {int(w[j]):#06x} without a mode")
+    hw = w[np.maximum(last_hdr, 0)]
+    hm = (hw >> 12) & 7
+    is_5 = is_delta & (hm == 4)
+    is_7 = is_delta & (hm == 6)
+    base = (hw & np.uint16(0x1FFF)) * np.uint16(2)
+    cnt = is_lit.astype(np.int64) + is_5.astype(np.int64) * 3 + is_7.astype(np.int64) * 2
+    end = np.cumsum(cnt)
+    k = int(end[-1])
+    pos = end - cnt
+    out = np.empty(k, np.uint16)
+    if np.any(is_lit):
+        out[pos[is_lit]] = w[is_lit]
+    if np.any(is_5):
+        p5, w5, b5 = pos[is_5], w[is_5], base[is_5]
+        out[p5] = b5 + (w5 & np.uint16(31))
+        out[p5 + 1] = b5 + ((w5 >> np.uint16(5)) & np.uint16(31))
+        out[p5 + 2] = b5 + ((w5 >> np.uint16(10)) & np.uint16(31))
+    if np.any(is_7):
+        p7, w7, b7 = pos[is_7], w[is_7], base[is_7]
+        out[p7] = b7 + (w7 & np.uint16(0x7F))
+        out[p7 + 1] = b7 + ((w7 >> np.uint16(8)) & np.uint16(0x7F))
     s = out[:min(k, n)]
     return s if k >= n else np.concatenate([s, np.full(n - k, 0x800, np.uint16)])
 
@@ -181,6 +200,8 @@ def head_from_xml(head, attachments):
     cfg = HeadConfig(name, _f(head, "MinRange"), _f(head, "MaxRange"), _f(st, "Gain"), _f(st, "TVG"),
                      _i(head, "CenterFreq"), _i(st, "SoundSpeed", 1500),
                      (p[0::2] + 1j * p[1::2]).astype(np.complex64), normalization, raw)
+    cfg.window_start = _f(st, "WindowStart", cfg.range_min)
+    cfg.window_stop = _f(st, "WindowStop", cfg.range_max)
     for t in head.findall("Transducer"):
         tr = Transducer(_i(t, "id"), _i(t, "HighFreq"), _i(t, "LowFreq"),
                         ORIENTATION.get((t.get("Orientation") or "RIGHT").upper(), 0))
@@ -228,68 +249,124 @@ def ping_from_xml(el, attachments, head, clock_offset=0.0):
     empty = (np.zeros(0, np.uint16), np.zeros(0, np.uint16))
     order = [channels.get(t.index, empty) for t in head.transducers] if head.transducers else list(channels.values())
     ts = round(_f(el, "Timestamp") - clock_offset, 3)       # rounded to ms (§6)
-    return Ping(_i(el, "Number"), ts, -time.timezone, _f(el, "WindowStart"), _f(el, "WindowStop"),
+    r_start = (_f(el, "WindowStart") if el.get("WindowStart") is not None
+               else getattr(head, "window_start", head.range_min))
+    if el.get("WindowStop") is not None:
+        r_stop = _f(el, "WindowStop")
+    else:
+        rx_fs = head.raw.get("u32_a", 0)
+        r_stop = (r_start + n * head.sound_speed / (2.0 * rx_fs)
+                  if n > 0 and rx_fs > 0 else getattr(head, "window_stop", head.range_max))
+    return Ping(_i(el, "Number"), ts, -time.timezone, r_start, r_stop,
                 [c[0] for c in order], [c[1] for c in order], pad_to_window=False)
 
 
 # ---------------------------------------------------------------- discovery (§8)
 
+def _getifaddrs_ipv4():
+    """Enumerates all AF_INET addresses (including secondary IPs) via libc getifaddrs on Linux/macOS."""
+    if sys.platform not in ("linux", "darwin"):
+        return set()
+    libc_name = "libc.so.6" if sys.platform == "linux" else "libc.dylib"
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+
+    class _Sockaddr(ctypes.Structure):
+        _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_char * 14)] \
+            if sys.platform == "darwin" else [("sa_family", ctypes.c_uint16), ("sa_data", ctypes.c_char * 14)]
+
+    class _Ifaddrs(ctypes.Structure):
+        pass
+
+    _Ifaddrs._fields_ = [
+        ("ifa_next", ctypes.POINTER(_Ifaddrs)),
+        ("ifa_name", ctypes.c_char_p),
+        ("ifa_flags", ctypes.c_uint),
+        ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+    ]
+    libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
+    libc.freeifaddrs.argtypes = [ctypes.POINTER(_Ifaddrs)]
+    head = ctypes.POINTER(_Ifaddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        return set()
+    ips = set()
+    try:
+        cur = head
+        while cur:
+            ifa = cur.contents
+            if ifa.ifa_addr and ifa.ifa_addr.contents.sa_family == socket.AF_INET:
+                raw = ifa.ifa_addr.contents.sa_data[2:6]
+                ips.add(socket.inet_ntoa(raw))
+            cur = ifa.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return ips
+
+
 def _local_ips():
     ips = {"127.0.0.1"}
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 1))      # sends nothing; only picks the outgoing interface
-        ips.add(s.getsockname()[0])
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 1))      # sends nothing; only picks the outgoing interface
+            ips.add(s.getsockname()[0])
     except OSError:
         pass
     try:
-        import fcntl
-        siocgifaddr = 0xC0206921 if sys.platform == "darwin" else 0x8915    # ifreq: same address offset on both
-        for _, name in socket.if_nameindex():
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                r = fcntl.ioctl(s.fileno(), siocgifaddr, struct.pack("256s", name[:15].encode()))
-                ips.add(socket.inet_ntoa(r[20:24]))
-            except OSError:
-                pass
-            finally:
-                s.close()
-    except (ImportError, AttributeError, OSError):
-        pass
+        ips.update(_getifaddrs_ipv4())
+    except OSError:
+        try:
+            import fcntl
+            siocgifaddr = 0xC0206921 if sys.platform == "darwin" else 0x8915
+            for _, name in socket.if_nameindex():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    try:
+                        r = fcntl.ioctl(s.fileno(), siocgifaddr, struct.pack("256s", name[:15].encode()))
+                        ips.add(socket.inet_ntoa(r[20:24]))
+                    except OSError:
+                        pass
+        except (ImportError, AttributeError, OSError):
+            pass
     return sorted(ips)
 
 
 def discover(timeout=2.0, port=PORT):
     """Sends a DiscoveryRequest on every interface → list of dicts (Host, Port, UUID…), one per UUID."""
     found, socks = {}, []
-    for ip in _local_ips():
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-            s.bind((ip, 0))
-            s.sendto(udp_envelope(0, message(DISCOVERY_REQ)), (DISCOVERY_GROUP, port))
-            s.setblocking(False)
-            socks.append(s)
-        except OSError:
-            s.close()
-    end = time.time() + timeout
-    while time.time() < end and socks:
-        for s in socks:
+    try:
+        for ip in _local_ips():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                d, addr = s.recvfrom(4096)
-            except (BlockingIOError, OSError):
-                continue
-            if len(d) < 22 or read_header(d[8:])[2] != DISCOVERY_RES:
-                continue
-            el, _ = read_xml(d[22:])
-            info = dict(el.attrib)
-            info.setdefault("Host", addr[0])
-            found.setdefault(info.get("UUID") or info["Host"], info)
-        time.sleep(0.02)
-    for s in socks:
-        s.close()
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                s.bind((ip, 0))
+                s.sendto(udp_envelope(0, message(DISCOVERY_REQ)), (DISCOVERY_GROUP, port))
+                s.setblocking(False)
+                socks.append(s)
+            except OSError:
+                s.close()
+        end = time.monotonic() + max(0.0, float(timeout))
+        while socks:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            readable, _, _ = select.select(socks, [], [], min(rem, 0.1))
+            for s in readable:
+                while True:
+                    try:
+                        d, addr = s.recvfrom(4096)
+                    except (BlockingIOError, OSError):
+                        break
+                    if len(d) < 22 or read_header(d[8:])[2] != DISCOVERY_RES:
+                        continue
+                    try:
+                        el, _ = read_xml(d[22:])
+                    except (ET.ParseError, struct.error, NetError):
+                        continue
+                    info = dict(el.attrib)
+                    info.setdefault("Host", addr[0])
+                    found.setdefault(info.get("UUID") or info["Host"], info)
+    finally:
+        for s in socks:
+            s.close()
     return list(found.values())
 
 
@@ -299,18 +376,20 @@ class NetSonar:
     """TCP connection to a sonar (real or emulated). Reader thread + wait by message ID (§4)."""
 
     def __init__(self, host, port=PORT, timeout=10.0, sync_clock=True):
-        if ":" in host:
+        if host.count(":") == 1:
             host, p = host.rsplit(":", 1)
             port = int(p)
         self.host, self.port, self.timeout = host, port, timeout
         try:
-            self._sock = socket.create_connection((host, port), timeout=5.0)
+            self._sock = socket.create_connection((host, port), timeout=min(5.0, float(timeout)))
         except OSError as e:
             raise NetError(f"cannot connect to the sonar at {host}:{port}: {e}") from None
         self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         self._sock.settimeout(None)
         self._next_id = 1
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._waiting = {}                # id → [Event, response]
         self._closed = False
         self._error = None
@@ -342,36 +421,42 @@ class NetSonar:
         except OSError:
             pass
         self._sock.close()
+        with self._lock:
+            for target in self._waiting.values():
+                target[0].set()
+        if threading.current_thread() is not self._reader:
+            self._reader.join(2)
 
     # --- transport ---
-    def _recv(self, n):
-        b = b""
-        while len(b) < n:
-            d = self._sock.recv(n - len(b))
-            if not d:
+    def _recv_into(self, n):
+        buf = bytearray(n)
+        view = memoryview(buf)
+        got = 0
+        while got < n:
+            k = self._sock.recv_into(view[got:])
+            if not k:
                 raise NetError("connection closed by the sonar")
-            b += d
-        return b
+            got += k
+        return buf
 
     def _read_loop(self):
         try:
             while not self._closed:
-                hdr = self._recv(4)
-                size = struct.unpack(">I", hdr)[0]
-                if size < 14:
+                hdr = self._recv_into(14)
+                size, version, kind, ident = read_header(hdr)
+                if size < 14 or size > MAX_MESSAGE_SIZE:
                     raise NetError(f"message with size {size}")
-                msg = hdr + self._recv(size - 4)
-                _s, version, kind, ident = read_header(msg)
+                body = self._recv_into(size - 14) if size > 14 else b""
                 if version != 1:
                     continue
                 with self._lock:
                     target = self._waiting.get(ident) if ident else None
                 if target:
-                    target[1] = (kind, msg[14:])
+                    target[1] = (kind, body)
                     target[0].set()
                 elif kind == SETTINGS_UPDATE:           # unsolicited update from the sonar
                     try:
-                        self._configure((kind, msg[14:]), partial=True)
+                        self._configure((kind, body), partial=True)
                     except Exception:
                         pass
         except Exception as e:  # noqa: BLE001 — passed on to whoever is waiting
@@ -382,20 +467,29 @@ class NetSonar:
                     target[0].set()
 
     def send(self, kind, body=b"", ident=0):
-        self._sock.sendall(message(kind, body, ident))
+        try:
+            with self._send_lock:
+                self._sock.sendall(message(kind, body, ident))
+        except OSError as e:
+            raise NetError(f"send failed: {e}") from None
 
     def request(self, kind, body=b"", timeout=None):
         """Sends with a new ID and waits for the response with the same ID → (type, body)."""
         with self._lock:
+            if self._closed:
+                raise NetError("connection closed")
+            if self._error is not None:
+                raise NetError(f"connection lost: {self._error}")
             ident = self._next_id
-            self._next_id += 1
+            self._next_id = (self._next_id % 0xFFFFFFFF) + 1
             target = self._waiting[ident] = [threading.Event(), None]
+        wait_s = self.timeout if timeout is None else timeout
         try:
             self.send(kind, body, ident)
-            if not target[0].wait(timeout or self.timeout):
+            if not target[0].wait(wait_s):
                 raise NetError(f"no response to request {kind:#x} (ID {ident})")
             if target[1] is None:
-                raise NetError(f"connection lost: {self._error}")
+                raise NetError(f"connection lost: {self._error or 'closed'}")
             return target[1]
         finally:
             with self._lock:
@@ -410,11 +504,12 @@ class NetSonar:
         if sonar.tag != "Sonar":
             raise NetError(f"expected <Sonar>, got <{sonar.tag}>")
         if partial:
-            for head in sonar.findall("Head"):
-                i = _i(head, "id")
-                st = head.find("Settings")
-                if st is not None and i < len(self.heads):
-                    self._apply_settings(self.heads[i], st.attrib)
+            with self._lock:
+                for head in sonar.findall("Head"):
+                    i = _i(head, "id")
+                    st = head.find("Settings")
+                    if st is not None and 0 <= i < len(self.heads):
+                        self._apply_settings(self.heads[i], st.attrib)
             return
         self.config = sonar
         self.sonar_type = _i(sonar, "Type") if sonar.get("Type") is not None else None
@@ -430,6 +525,10 @@ class NetSonar:
 
     @staticmethod
     def _apply_settings(cfg, attrs):
+        if "WindowStart" in attrs:
+            cfg.window_start = float(attrs["WindowStart"])
+        if "WindowStop" in attrs:
+            cfg.window_stop = float(attrs["WindowStop"])
         if "Gain" in attrs:
             cfg.gain = float(attrs["Gain"])
         if "TVG" in attrs:
@@ -453,11 +552,21 @@ class NetSonar:
         h = ET.SubElement(sonar, "Head", id=str(head))
         ET.SubElement(h, "Settings", **{k: f"{v:.6f}" if isinstance(v, float) else str(v)
                                         for k, v in attrs.items()})
-        self._sock.sendall(xml_message(SETTINGS_UPDATE, sonar))
+        try:
+            with self._send_lock:
+                self._sock.sendall(xml_message(SETTINGS_UPDATE, sonar))
+        except OSError as e:
+            raise NetError(f"settings send failed: {e}") from None
 
     def adjust_range(self, head, start, stop):
         """Settings update with the range: the sonar does not reply (§4.2)."""
-        self._settings(head, WindowStart=float(start), WindowStop=float(stop))
+        cfg = self.heads[head]
+        start = max(cfg.range_min, min(float(start), cfg.range_max))
+        stop = max(start, min(float(stop), cfg.range_max))
+        self._settings(head, WindowStart=start, WindowStop=stop)
+        with self._lock:
+            cfg.window_start = start
+            cfg.window_stop = stop
 
     def adjust_gain(self, head, gain):
         self._settings(head, Gain=float(gain))

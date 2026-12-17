@@ -119,10 +119,19 @@ class VideoWriter:
 
 def fan_rgb(img, mapper, background=(0, 0, 0)):
     """Colour-mapped fan (display.ColorMapper) on a solid background → RGB uint8."""
-    rgba = mapper.map(img).astype(np.float32)
-    a = rgba[..., 3:4] / 255.0
-    bg = np.array(background, np.float32)
-    return (rgba[..., :3] * a + bg * (1 - a)).astype(np.uint8)
+    rgba = mapper.map(img)
+    alpha = rgba[..., 3]
+    if background == (0, 0, 0) and (alpha == 0).sum() + (alpha == 255).sum() == alpha.size:
+        out = rgba[..., :3].copy()
+        out[alpha == 0] = 0
+        return out
+    if (alpha == 0).sum() + (alpha == 255).sum() == alpha.size:
+        out = rgba[..., :3].copy()
+        out[alpha == 0] = np.asarray(background, np.uint8)
+        return out
+    a = alpha[..., None].astype(np.float32) * np.float32(1.0 / 255.0)
+    bg = np.asarray(background, np.float32)
+    return (rgba[..., :3].astype(np.float32) * a + bg * (np.float32(1.0) - a)).astype(np.uint8)
 
 
 def export(path, out_dir, formats=("png",), kind="xy", pings=None, head=0, mapper=None, fps=None,
@@ -136,43 +145,44 @@ def export(path, out_dir, formats=("png",), kind="xy", pings=None, head=0, mappe
     from . import display
     from .sdk import open as open_sonar
     from .son import SonError
-    sonar = open_sonar(path)
-    h = sonar.head(head)
-    n = h.n_pings
-    indices = list(range(n) if pings is None else pings)
-    for i in indices:
-        if not 0 <= i < n:
-            sonar.close()
-            raise SonError(f"ping {i} out of range 0..{n - 1}")
-    unknown = set(formats) - set(IMAGE_FORMATS) - {"mp4"}
-    if unknown:
-        raise ValueError(f"unknown format(s): {', '.join(sorted(unknown))}")
-    os.makedirs(out_dir, exist_ok=True)
-    name = os.path.splitext(os.path.basename(path))[0]
-    sink = ImageSink(os.path.join(out_dir, name), formats, kind)
-    video = None
-    if "mp4" in formats:
-        if fps is None:
-            t = [h.ping(i).timestamp for i in indices[:50]]
-            dt = np.median(np.diff(t)) if len(t) > 1 else 0.1
-            fps = min(max(1.0 / dt if dt > 0 else 10.0, 1.0), 60.0)
-        video = VideoWriter(os.path.join(out_dir, f"{name}_h{head}_{kind}.mp4"), fps)
-        mapper = mapper or display.ColorMapper(display.colormap(display.DEFAULTS["colormap"]))
-    render = (lambda p: h.image(p, "xy", crop=True)) if kind == "xy" else (lambda p: h.image(p, "rtheta"))
-    done = 0
-    try:
+    with open_sonar(path) as sonar:
+        h = sonar.head(head)
+        n = h.n_pings
+        indices = list(range(n) if pings is None else pings)
         for i in indices:
-            p = h.ping(i)
-            img, geo = render(p)
-            sink.write(head, p, img, geo)
+            if not 0 <= i < n:
+                raise SonError(f"ping {i} out of range 0..{n - 1}")
+        unknown = set(formats) - set(IMAGE_FORMATS) - {"mp4"}
+        if unknown:
+            raise ValueError(f"unknown format(s): {', '.join(sorted(unknown))}")
+        os.makedirs(out_dir, exist_ok=True)
+        name = os.path.splitext(os.path.basename(path))[0]
+        sink = ImageSink(os.path.join(out_dir, name), formats, kind)
+        video = None
+        prefetched = {}
+        try:
+            if "mp4" in formats:
+                if fps is None:
+                    for i in indices[:50]:
+                        prefetched[i] = h.ping(i)
+                    t = [prefetched[i].timestamp for i in indices[:50]]
+                    dt = np.median(np.diff(t)) if len(t) > 1 else 0.1
+                    fps = min(max(1.0 / dt if dt > 0 else 10.0, 1.0), 60.0)
+                video = VideoWriter(os.path.join(out_dir, f"{name}_h{head}_{kind}.mp4"), fps)
+                mapper = mapper or display.ColorMapper(display.colormap(display.DEFAULTS["colormap"]))
+            render = (lambda p: h.image(p, "xy", crop=True)) if kind == "xy" else (lambda p: h.image(p, "rtheta"))
+            done = 0
+            for i in indices:
+                p = prefetched.pop(i, None) or h.ping(i)
+                img, geo = render(p)
+                sink.write(head, p, img, geo)
+                if video is not None:
+                    video.add(fan_rgb(img, mapper))
+                done += 1
+                if progress is not None and progress(done, len(indices)) is False:
+                    break
+        finally:
+            sink.close()
             if video is not None:
-                video.add(fan_rgb(img, mapper))
-            done += 1
-            if progress is not None and progress(done, len(indices)) is False:
-                break
-    finally:
-        sink.close()
-        sonar.close()
-        if video is not None:
-            video.close()
+                video.close()
     return done

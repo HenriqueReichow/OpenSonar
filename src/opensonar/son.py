@@ -50,6 +50,8 @@ class Reader:
         return v
 
     def bytes(self, n):
+        if n < 0 or self.pos + n > len(self.d):
+            raise SonError(f"truncated record: needed {n} bytes at {self.pos}/{len(self.d)}")
         v = self.d[self.pos:self.pos + n]
         self.pos += n
         return v
@@ -164,12 +166,15 @@ def _read_channel(r, mode, swap):
     n_samples, n_bytes = r.u32(), r.u32()
     data = r.bytes(n_bytes)
     if mode == 2:
-        data = bytes(np.frombuffer(data, np.uint8) ^ 0x4C)
+        data = np.frombuffer(data, np.uint8) ^ 0x4C
     if mode in (1, 2):
-        data = zlib.decompress(data)
+        try:
+            data = zlib.decompress(data)
+        except zlib.error as e:
+            raise SonError(f"corrupt signal zlib stream: {e}") from None
     elif mode != 0:
         raise SonError(f"unknown compression: {mode}")
-    s = np.frombuffer(data, ">u2" if swap else "<u2").astype(np.uint16)
+    s = np.frombuffer(data, ">u2" if swap else "<u2").astype(np.uint16, copy=False)
     if s.size != n_samples:
         raise SonError(f"expected {n_samples} samples, read {s.size}")
     return s
@@ -201,13 +206,17 @@ class SonFile:
 
     # --- block layer ---
     def chain(self, start):
-        blocks, n = [], start
+        blocks, seen, n = [], set(), start
         while n:
-            if n in blocks or (n + 1) * BLOCK_SIZE > len(self._b):
+            if n in seen or (n + 1) * BLOCK_SIZE > len(self._b):
                 raise SonError(f"invalid block chain at {n}")
+            seen.add(n)
             blocks.append(n)
             n = struct.unpack_from(">I", self._b, n * BLOCK_SIZE)[0]
         return blocks
+
+    def close(self):
+        self._b = b""
 
     def read_object(self, start):
         return b"".join(self._b[n * BLOCK_SIZE + 8:(n + 1) * BLOCK_SIZE] for n in self.chain(start))

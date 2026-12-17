@@ -24,8 +24,12 @@ import numpy as np
 def raw_layout(rtheta, full_scale):
     """opensonar R-Theta image (row 0 = far, column 0 = left-most) → float32 0–1, rows near → far,
     columns right-most → left-most."""
-    img = np.asarray(rtheta, np.float32)[::-1, ::-1] / np.float32(full_scale)
-    return np.ascontiguousarray(np.clip(img, 0.0, 1.0))
+    if full_scale <= 0:
+        raise ValueError(f"full_scale must be > 0 (got {full_scale})")
+    img = np.empty(rtheta.shape, "<f4")
+    np.multiply(rtheta[::-1, ::-1], np.float32(1.0 / full_scale), out=img)
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
 
 
 def load_type(name):
@@ -47,5 +51,7 @@ def fill(msg, header, rtheta, full_scale):
     msg.bins_range, msg.bins_azimuth = int(raw.shape[0]), int(raw.shape[1])
     msg.raw_image = Image(header=header, height=int(raw.shape[0]), width=int(raw.shape[1]), encoding="32FC1",
                           is_bigendian=0, step=int(raw.shape[1]) * 4)
-    msg.raw_image.data = array("B", raw.tobytes())
+    data = array("B")
+    data.frombytes(memoryview(raw).cast("B"))
+    msg.raw_image.data = data
     return msg
