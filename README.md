@@ -75,7 +75,7 @@ It is organised in layers, and each one can be used on its own:
 | **Share** | the service publishes every ping (raw signal + optional image, corrected UTC time) to any number of programs over ZeroMQ, and takes commands ([`docs/SERVER.md`](docs/SERVER.md)) |
 | **Program** | a Python API for files and live sonars: `opensonar.open(...)`, XY/R-Theta images, the common `Frame`, `.son` writing ([`docs/API.md`](docs/API.md)) |
 | **ROS 2** | `ros2/`: a Humble node publishing the fan, the raw pings or the beam frames, head info, diagnostics, and optionally the ping in a simulator's imaging-sonar message ([`ros2/README.md`](ros2/README.md)) |
-| **Embed** | on a Raspberry Pi or any small computer without a screen: install without the interface, record from boot (`opensonar record`, split files), web page, BlueOS extension, topside `opensonar gui --host` ([`docs/EMBEDDED.md`](docs/EMBEDDED.md)) |
+| **Embed** | on a Raspberry Pi or any small computer without a screen: install without the interface, record from boot (`opensonar record`, split files), web page with live MJPEG video, raw pings over the network (ZeroMQ, or ROS 2 in a container), BlueOS extension, topside `opensonar gui --host` ([`docs/EMBEDDED.md`](docs/EMBEDDED.md)) |
 | **Install** | `.deb` for Ubuntu 22.04/24.04 and an AppImage, with Python bundled: menu entry, `opensonar` command, optional systemd service ([`docs/INSTALL.md`](docs/INSTALL.md)) |
 | **Test without hardware** | emulated sonars that speak each protocol and replay a `.son` or a `.aris` |
 
@@ -152,6 +152,9 @@ opensonar server --bind 0.0.0.0                  # on the vehicle (or its boot u
 opensonar gui --host <vehicle IP>                # on the topside: images made here (~17/s from a Pi 4)
 opensonar gui --host <vehicle IP> --server-images  # images made on the vehicle (slower on a Pi)
 ```
+Without the GUI, the vehicle also gives live video at `http://<vehicle IP>:9450/stream.mjpg` (browser,
+VLC, ground station), the raw pings in binary on `tcp://<vehicle IP>:4546`
+([`docs/SERVER.md`](docs/SERVER.md) §3), and ROS 2 topics from a container (`ros2/Dockerfile`).
 
 ### macOS
 `pip install ".[gui,viewer]"` from a clone (no package yet); set the wired card's IP by hand:

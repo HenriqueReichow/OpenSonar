@@ -68,3 +68,25 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(files[0]["name"], "escape.son")
         self.assertEqual(len(self.get("files/escape.son")), os.path.getsize(rec["path"]))
         self.assertFalse(self.post("range", head=9, stop=5)["ok"])
+
+    def test_live_mjpeg_stream_from_raw_pings(self):
+        import io
+        from PIL import Image
+        self.post("connect", source=f"127.0.0.1:{self.emu.tcp_port}")
+        self.assertTrue(self.post("start", heads=[0])["ok"])        # raw pings only: the page draws
+        self.assertFalse(self.srv.with_image)
+        with urlopen(self.url + "stream.mjpg?head=0&fps=20&width=400", timeout=20) as r:
+            self.assertIn("multipart/x-mixed-replace", r.headers["Content-Type"])
+            frames, t0 = [], time.time()
+            while len(frames) < 3:
+                line = r.readline()
+                if line.lower().startswith(b"content-length:"):
+                    n = int(line.split(b":")[1])
+                    r.readline()
+                    frames.append(r.read(n))
+        pic = Image.open(io.BytesIO(frames[-1]))
+        self.assertEqual((pic.format, pic.width), ("JPEG", 400))
+        self.assertGreater(len(set(pic.convert("L").getdata())), 10)  # an actual fan, not a blank frame
+        self.assertLess(time.time() - t0, 10)
+        self.assertIn(b"stream.mjpg", self.get(""))
+        self.post("stop")

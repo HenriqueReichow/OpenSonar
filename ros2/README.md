@@ -19,6 +19,9 @@ running, the node starts one, and stops it when the node exits. The node needs o
 
 ## Build
 
+On a computer without ROS 2 (Raspberry Pi OS, BlueOS) the node runs in a container instead:
+`ros2/Dockerfile` (`docs/EMBEDDED.md`, *ROS 2 on the vehicle*).
+
 ```sh
 sudo apt install python3-zmq                     # once
 sudo apt install ./opensonar_<version>_amd64.deb   # the opensonar service (puts `opensonar` on the PATH)

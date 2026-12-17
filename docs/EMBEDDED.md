@@ -15,8 +15,15 @@ git clone https://github.com/HenriqueReichow/OpenSonar && cd OpenSonar
 sudo sh packaging/install-embedded.sh
 ```
 
-This creates `/opt/opensonar` (about 120 MB), links `opensonar` into `/usr/local/bin` and installs two
-systemd units, both off: `opensonar-server` and `opensonar-record`. In your own Python environment:
+This creates `/opt/opensonar` (about 120 MB), links `opensonar` into `/usr/local/bin`, creates the system
+user `opensonar` and installs three systemd units, all off: `opensonar-server` (runs as `opensonar`),
+`opensonar-web` (the page and the live video, same user, so it serves the service's recordings in
+`/var/lib/opensonar`) and `opensonar-record`. For a vehicle that sends everything to the surface:
+
+```sh
+sudo sed -i 's|^OPENSONAR_ARGS=.*|OPENSONAR_ARGS="--bind 0.0.0.0"|' /etc/default/opensonar-server
+sudo systemctl enable --now opensonar-server opensonar-web
+``` In your own Python environment:
 `pip install "opensonar[server]"` from the repository.
 
 ## Record from boot
@@ -58,10 +65,38 @@ Then, on the topside computer:
   in the service's folder (`/var/lib/opensonar` for the systemd unit); MP4 video is made on the topside.
   The vehicle only forwards the raw pings and the topside makes the images (a Raspberry Pi 4 made
   ~1.6 images/s with 4.2.2, before the faster image code; not measured again yet). `--server-images` makes them on the vehicle instead.
-- **web page:** `opensonar web --data /var/lib/opensonar` on the vehicle, then `http://<vehicle IP>:9450/`
-  in a browser: connect, heads, range, start/stop, record, notes, and download of the recordings.
+- **web page:** `opensonar web --data /var/lib/opensonar` on the vehicle (the `opensonar-web` unit), then
+  `http://<vehicle IP>:9450/` in a browser: live image, connect, heads, range, start/stop, record, notes,
+  and download of the recordings.
+- **live video:** `http://<vehicle IP>:9450/stream.mjpg?head=0` is an MJPEG stream (also `&fps=10`,
+  `&width=800`) that opens in a browser, VLC (*Open Network Stream*) or a ground station's video widget.
+  The page makes the images from the raw pings in its own process, only for the newest ping, so the
+  service keeps acquiring at full rate and the video never lags behind: on a slow computer it shows
+  fewer frames per second, not older ones.
+- **raw data (binary):** every ping with the samples of every transducer (`uint16`), its UTC time,
+  range, gain and TVG goes out on `tcp://<vehicle IP>:4546` (ZeroMQ PUB). The message format is in
+  `docs/SERVER.md` §3 and `examples/subscriber.py` reads it; any language with ZeroMQ can.
+- **ROS 2:** the node in a container on the vehicle (below) publishes the same pings as ROS 2 topics.
 - **scripts:** `opensonar ctl --address tcp://<vehicle IP>:4545 status`, or `opensonar.client` in Python
   (docs/SERVER.md).
+
+## ROS 2 on the vehicle
+
+Raspberry Pi OS has no ROS 2 packages, so the node runs in a container (`ros2/Dockerfile`, ROS 2 Humble)
+next to the service, on the host network. Install Docker once (`curl -fsSL https://get.docker.com | sh`),
+then from the repository:
+
+```sh
+docker build -f ros2/Dockerfile -t opensonar-ros .        # ~10 min on a Pi 4
+docker run -d --restart unless-stopped --network host --ipc host --name opensonar-ros opensonar-ros
+```
+
+It publishes `/sonar/head<N>/raw` (raw samples, `opensonar_msgs/RawPing`), `/sonar/head<N>/info`,
+`/sonar/status` and `/diagnostics` (`ros2/README.md`); any computer on the same network and
+`ROS_DOMAIN_ID` receives them. The image topic is off, because a Pi makes images slowly; the topside
+can make them from `RawPing` (`ros2/README.md`, *Reprocessing a RawPing*), or turn it on with
+`-p publish_image:=true`. Other parameters: append `-p name:=value` to the `docker run` line after
+`opensonar-ros ros2 run opensonar_ros sonar_node --ros-args -p start_service:=false`.
 
 ## BlueOS extension
 

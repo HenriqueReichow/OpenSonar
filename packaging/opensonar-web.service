@@ -1,0 +1,16 @@
+[Unit]
+Description=opensonar web page (control, recordings and live MJPEG video of the service)
+Documentation=https://github.com/HenriqueReichow/OpenSonar/blob/master/docs/EMBEDDED.md
+After=opensonar-server.service network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/default/opensonar-web
+ExecStart=/opt/opensonar/bin/opensonar web --data /var/lib/opensonar $OPENSONAR_ARGS
+User=opensonar
+StateDirectory=opensonar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
