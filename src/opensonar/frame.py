@@ -3,9 +3,16 @@
 Families that beamform in hardware hand out frames directly; families that deliver raw signals
 (P900/M900) build one from their R-Theta image. Everything downstream (XY image, 3D) only needs this.
 """
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
+import threading
 
 import numpy as np
+
+_XY_CACHE = OrderedDict()
+_XY_CACHE_MAX = 8
+_XY_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -73,25 +80,61 @@ def render(config, ping, kind="xy", smooth=True, crop=False):
     raise ValueError(f"unknown image kind: {kind!r}")
 
 
+def _xy_map(r, th, res):
+    h = hashlib.blake2b(digest_size=16)
+    h.update(repr((len(r), len(th), float(res))).encode())
+    h.update(np.ascontiguousarray(r, np.float64).tobytes())
+    h.update(np.ascontiguousarray(th, np.float64).tobytes())
+    key = h.digest()
+    with _XY_CACHE_LOCK:
+        v = _XY_CACHE.get(key)
+        if v is not None:
+            _XY_CACHE.move_to_end(key)
+            return v
+    r_max = float(r[-1])
+    x_lo = r_max * min(float(np.sin(th[0])), 0.0)
+    x_hi = r_max * max(float(np.sin(th[-1])), 0.0)
+    if th[0] < -np.pi / 2:
+        x_lo = -r_max
+    if th[-1] > np.pi / 2:
+        x_hi = r_max
+    y_hi = r_max
+    y_lo = min(0.0, r_max * float(np.cos(th[0])), r_max * float(np.cos(th[-1])))
+    cols = int(np.ceil((x_hi - x_lo) / res)) + 1
+    rows = int(np.ceil((y_hi - y_lo) / res)) + 1
+    origin_col = int(np.rint(-x_lo / res))
+    origin_row = int(np.rint(y_hi / res))
+    X = (np.arange(cols, dtype=np.float32) - origin_col)[None, :] * np.float32(res)
+    Y = (origin_row - np.arange(rows, dtype=np.float32))[:, None] * np.float32(res)
+    R = np.hypot(X, Y)
+    T = np.arctan2(X, Y)
+    ri = np.rint(np.interp(R, r, np.arange(len(r)), left=-1, right=-1)).astype(np.int32)
+    ti = np.rint(np.interp(T, th, np.arange(len(th)), left=-1, right=-1)).astype(np.int32)
+    inside = (ri >= 0) & (ti >= 0)
+    dst_idx = np.flatnonzero(inside).astype(np.int32)
+    src_idx = (ri[inside] * len(th) + ti[inside]).astype(np.int32)
+    v = (rows, cols, origin_row, origin_col, X, Y, dst_idx, src_idx)
+    with _XY_CACHE_LOCK:
+        _XY_CACHE[key] = v
+        while len(_XY_CACHE) > _XY_CACHE_MAX:
+            _XY_CACHE.popitem(last=False)
+    return v
+
+
 def to_xy(frame, resolution=None):
     """(u16 XY image, geometry) by nearest-neighbour lookup: row 0 = maximum y, sonar origin at
     geo['origin_row'/'origin_col']; pixels outside the fan are 0. resolution in m/pixel
     (default: the range step)."""
     r, th = frame.ranges, frame.beam_angles
+    if len(r) == 0 or len(th) == 0:
+        raise ValueError("empty frame ranges or beam_angles")
     res = float(resolution or frame.res)
-    r_max = r[-1]
-    x_lo, x_hi = r_max * min(np.sin(th[0]), 0.0), r_max * max(np.sin(th[-1]), 0.0)
-    y_hi = r_max
-    cols = int(np.ceil((x_hi - x_lo) / res)) + 1
-    rows = int(np.ceil(y_hi / res)) + 1
-    X = x_lo + res * np.arange(cols)[None, :]
-    Y = y_hi - res * np.arange(rows)[:, None]
-    R, T = np.hypot(X, Y), np.arctan2(X, Y)
-    ri = np.rint(np.interp(R, r, np.arange(len(r)), left=-1, right=-1)).astype(int)
-    ti = np.rint(np.interp(T, th, np.arange(len(th)), left=-1, right=-1)).astype(int)
-    inside = (ri >= 0) & (ti >= 0)
-    out = np.zeros((rows, cols), dtype=np.uint16)
-    out[inside] = frame.intensity[ri[inside], ti[inside]]
-    geo = dict(res=res, rows=rows, cols=cols, origin_row=int(np.rint(y_hi / res)),
-               origin_col=int(np.rint(-x_lo / res)), X=X, Y=Y)
+    if res <= 0:
+        raise ValueError(f"invalid resolution: {res}")
+    rows, cols, origin_row, origin_col, X, Y, dst_idx, src_idx = _xy_map(r, th, res)
+    out = np.zeros(rows * cols, dtype=np.uint16)
+    out[dst_idx] = np.ascontiguousarray(frame.intensity, dtype=np.uint16).ravel()[src_idx]
+    out = out.reshape(rows, cols)
+    geo = dict(res=res, rows=rows, cols=cols, rows_xy=rows, cols_xy=cols,
+               origin_row=origin_row, origin_col=origin_col, X=X, Y=Y)
     return out, geo

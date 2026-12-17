@@ -271,15 +271,19 @@ class ArisNet:
 
     def _alive(self):
         """False when the sonar closed the command stream (it says nothing otherwise)."""
-        import select
+        import selectors
         with self._lock:
             tcp = self._tcp
         if tcp is None:
             return False
         try:
-            readable, _, _ = select.select([tcp], [], [], 0)
-            return not (readable and tcp.recv(4096, socket.MSG_PEEK) == b"")
-        except OSError:
+            with selectors.DefaultSelector() as sel:
+                sel.register(tcp, selectors.EVENT_READ)
+                if not sel.select(0):
+                    return True
+            data = tcp.recv(4096)
+            return data != b""
+        except (OSError, ValueError):
             return False
 
     def _link(self):
@@ -314,20 +318,35 @@ class ArisNet:
         return start, start + s["sample_period"] * s["samples_per_beam"] * 1e-6 * c / 2
 
     def adjust_range(self, start, stop):
-        """Sample window [start, stop] m, keeping the sample period and changing the sample count; the
+        """Sample window [start, stop] m, keeping nominal sample period when possible; the
         period grows only when 4096 samples are not enough. The cycle period and frame rate follow."""
-        c, s = self.sound_speed, self.settings
+        c = self.sound_speed
+        base_period = DEFAULTS.get(self.system_type, DEFAULTS[1])["sample_period"]
         delay = _clamp(int(round(2 * start / c * 1e6)), *START_DELAY)
         length = max(2 * (stop - start) / c * 1e6, 1.0)                 # µs of sampling
-        period = _clamp(max(s["sample_period"], int(np.ceil(length / SAMPLES_PER_BEAM[1]))), *SAMPLE_PERIOD)
+        period = _clamp(max(base_period, int(np.ceil(length / SAMPLES_PER_BEAM[1]))), *SAMPLE_PERIOD)
         samples = _clamp(int(np.ceil(length / period)), *SAMPLES_PER_BEAM)
-        s.update(sample_start_delay=delay, sample_period=period, samples_per_beam=samples)
-        self._fit_timing()
-        self._send_acoustics()
+        with self._lock:
+            self.settings.update(sample_start_delay=delay, sample_period=period, samples_per_beam=samples)
+            self._fit_timing()
+            self.settings["cookie"] += 1
+            if self._tcp is None:
+                raise ArisNetError("not connected")
+            try:
+                self._tcp.sendall(command(SET_ACOUSTICS, acoustics_message(self.settings)))
+            except OSError as e:
+                raise ArisNetError(f"adjust_range failed: {e}") from None
 
     def adjust_gain(self, gain):
-        self.settings["receiver_gain"] = float(_clamp(float(gain), *GAIN))
-        self._send_acoustics()
+        with self._lock:
+            self.settings["receiver_gain"] = float(_clamp(float(gain), *GAIN))
+            self.settings["cookie"] += 1
+            if self._tcp is None:
+                raise ArisNetError("not connected")
+            try:
+                self._tcp.sendall(command(SET_ACOUSTICS, acoustics_message(self.settings)))
+            except OSError as e:
+                raise ArisNetError(f"adjust_gain failed: {e}") from None
 
     def _fit_timing(self):
         """Cycle period ≥ delay + samples × period + 360 µs, and frame period > cycle × pings per frame."""
@@ -349,7 +368,7 @@ class ArisNet:
                 return
             try:
                 frame = self._part(data)
-            except (ArisNetError, aris.ArisError):
+            except (ArisNetError, aris.ArisError, ValueError, TypeError, IndexError):
                 continue
             if frame is not None:
                 with self._new:
@@ -361,21 +380,34 @@ class ArisNet:
     def _part(self, data):
         """Adds one frame part; returns the frame when it is complete. Incomplete frames are dropped."""
         f = decode(data)
-        index, total, offset = f.get(1, 0), f.get(2, 0), f.get(5, 0)
+        index, total, offset = int(f.get(1, 0)), int(f.get(2, 0)), int(f.get(5, 0))
         payload = f.get(4, b"")
+        if not isinstance(payload, (bytes, bytearray, memoryview)):
+            return None
         if 3 in f:
+            if total <= 0 or total > 2 * 1024 * 1024:
+                return None
             for old in [k for k in self._parts if k < index]:       # a newer frame began
                 del self._parts[old]
-            self._parts[index] = [bytes(f[3]), bytearray(total), 0]
+            while len(self._parts) >= 4:                            # also evict stale entries on index wrap
+                del self._parts[next(iter(self._parts))]
+            if index not in self._parts:
+                self._parts[index] = [bytes(f[3]), bytearray(total), bytearray(total), 0]
         part = self._parts.get(index)
-        if part is None or offset + len(payload) > len(part[1]):
+        if part is None or offset < 0 or offset + len(payload) > len(part[1]):
             return None
-        part[1][offset:offset + len(payload)] = payload
-        part[2] += len(payload)
-        if part[2] < len(part[1]):
+        end = offset + len(payload)
+        part[1][offset:end] = payload
+        seen = part[2]
+        # count only newly received bytes (duplicate UDP packets do not complete the frame early)
+        new_bytes = len(payload) - seen[offset:end].count(1)
+        if new_bytes:
+            seen[offset:end] = b"\x01" * len(payload)
+            part[3] += new_bytes
+        if part[3] < len(part[1]):
             return None
         del self._parts[index]
-        return self._finish(*part[:2])
+        return self._finish(part[0], part[1])
 
     def frame(self, timeout=None):
         """Oldest frame not read yet (opensonar.frame.Frame). timeout: s to wait (None = until one
@@ -424,10 +456,12 @@ class ArisNet:
     def _finish(self, raw_header, data):
         h = aris.read_frame_header(raw_header.ljust(aris.HEADER_SIZE, b"\0"))
         n = h["samples_per_beam"]
+        if n <= 0:
+            raise ArisNetError(f"invalid samples_per_beam: {n}")
         if h["reordered"]:
-            ordered = np.frombuffer(bytes(data), np.uint8).reshape(n, -1)
+            ordered = np.frombuffer(data, np.uint8).reshape(n, -1).copy()
         else:
-            ordered = aris.reorder(bytes(data), h["ping_mode"], n)
+            ordered = aris.reorder(data, h["ping_mode"], n)
             h["reordered"] = 1
         self.sound_speed = h["sound_speed"] or self.sound_speed
         self.serial = self.serial or h["serial"]

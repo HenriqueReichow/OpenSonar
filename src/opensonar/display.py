@@ -100,12 +100,14 @@ class ColorMapper:
     def __init__(self, colors=None, gamma=DEFAULTS["gamma"], auto=DEFAULTS["auto"],
                  sensitivity=DEFAULTS["sensitivity"], intensity=DEFAULTS["intensity"]):
         self.colors = _copper() if colors is None else np.asarray(colors, np.uint8)
+        self._rgba = np.concatenate([self.colors, np.full((len(self.colors), 1), 255, np.uint8)], 1)
         self.gamma = float(gamma)
         self.bottom = int(sensitivity)
         self.top = self.top_for(intensity)
         self.auto = bool(auto)
         self._first_auto = True
         self._lut = None
+        self._lut_u32 = None
 
     # sliders
     @staticmethod
@@ -131,7 +133,9 @@ class ColorMapper:
 
     def set_colors(self, colors):
         self.colors = np.asarray(colors, np.uint8)
+        self._rgba = np.concatenate([self.colors, np.full((len(self.colors), 1), 255, np.uint8)], 1)
         self._lut = None
+        self._lut_u32 = None
 
     def set_auto(self, on):
         if on and not self.auto:
@@ -141,23 +145,28 @@ class ColorMapper:
     # table
     def lut(self):
         if self._lut is None:
-            n = len(self.colors)
-            rgba = np.concatenate([self.colors, np.full((n, 1), 255, np.uint8)], 1)
-            v = np.arange(65536)
-            b, t = self.bottom, self.top
+            rgba = self._rgba
+            n = len(rgba)
+            lut = np.empty((65536, 4), np.uint8)
+            b, t = max(0, min(self.bottom, 65536)), max(0, min(self.top, 65536))
             if b < t:
-                f = np.clip((v - b) / float(t - b), 0.0, 1.0) ** self.gamma
-                idx = np.rint(f * (n - 1)).astype(np.int64)
+                lut[:b] = rgba[0]
+                v = np.arange(b, t, dtype=np.float32)
+                f = ((v - np.float32(b)) * np.float32(1.0 / (t - b))) ** np.float32(self.gamma)
+                idx = np.rint(f * np.float32(n - 1)).astype(np.int32)
+                lut[b:t] = rgba[idx]
+                lut[t:] = rgba[n - 1]
             else:
-                idx = np.full(65536, n // 2)
-            lut = rgba[idx]
-            lut[v < b] = rgba[0]
+                lut[:b] = rgba[0]
+                lut[b:] = rgba[n // 2]
             lut[0] = 0
             self._lut = lut
+            self._lut_u32 = lut.view(np.uint32).ravel()
         return self._lut
 
     def _auto_update(self, img):
-        nz = img[img > 0]
+        sample = img[::4, ::4] if img.size > 262144 else img
+        nz = sample[sample > 0]
         if nz.size == 0:
             return
         hist = np.bincount(nz >> 4, minlength=4096)
@@ -176,12 +185,15 @@ class ColorMapper:
         if (b, t) != (self.bottom, self.top):
             self.bottom, self.top = b, t
             self._lut = None
+            self._lut_u32 = None
 
     def map(self, img):
         """u16 image → (rows, cols, 4) uint8 RGBA."""
         if self.auto:
             self._auto_update(img)
-        return self.lut()[img]
+        if self._lut_u32 is None:
+            self.lut()
+        return self._lut_u32[img].view(np.uint8).reshape(*img.shape, 4)
 
 
 # ---------------------------------------------------------------- geometry of the published XY image
@@ -198,6 +210,8 @@ def crop_fan(img, meta_image, radius):
     """Crops the XY image to the pixels within `radius` m of the sonar (the full image covers the
     head's maximum range). Returns (image, meta) with the origin moved accordingly."""
     res, r0, c0 = meta_image["res"], meta_image["origin_row"], meta_image["origin_col"]
+    if res <= 0 or radius <= 0:
+        return img, dict(meta_image, rows=img.shape[0], cols=img.shape[1])
     k = int(np.ceil(radius / res)) + 1
     top, bottom = max(r0 - k, 0), min(r0 + k + 1, img.shape[0])
     left, right = max(c0 - k, 0), min(c0 + k + 1, img.shape[1])

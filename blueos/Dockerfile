@@ -2,11 +2,13 @@
 # Build from the repository root (docs/EMBEDDED.md):
 #   docker buildx build --platform linux/arm64,linux/arm/v7 -f blueos/Dockerfile -t USER/blueos-opensonar:4.2.2 --push .
 FROM python:3.11-slim-bookworm
+ENV PYTHONUNBUFFERED=1
 
 COPY pyproject.toml README.md /src/
 COPY src /src/src
 RUN pip install --no-cache-dir "/src[server]" && rm -rf /src
 COPY blueos/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
 WORKDIR /data
 EXPOSE 9450 4545 4546

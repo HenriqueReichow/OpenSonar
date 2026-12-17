@@ -73,20 +73,65 @@ def _decimation(head, tr):
     return head.raw["u32_b"] // head_fs(head)
 
 
+_HANN_CACHE = {}
+_GAIN_CACHE = OrderedDict()
+_DELAY_CACHE = OrderedDict()
+_BOX_CACHE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
+def _hann_f32(n=N_FFT):
+    with _CACHE_LOCK:
+        w = _HANN_CACHE.get(n)
+    if w is None:
+        w = hann_window(n).astype(F32)
+        with _CACHE_LOCK:
+            _HANN_CACHE[n] = w
+    return w
+
+
+def _beam_gain_cached(table, n_beams=N_BEAMS):
+    key = (table.dtype.str, table.tobytes(), n_beams)
+    with _CACHE_LOCK:
+        v = _GAIN_CACHE.get(key)
+        if v is not None:
+            _GAIN_CACHE.move_to_end(key)
+            return v
+    v = beam_gain(table, n_beams).astype(F32)
+    with _CACHE_LOCK:
+        _GAIN_CACHE[key] = v
+        while len(_GAIN_CACHE) > 32:
+            _GAIN_CACHE.popitem(last=False)
+    return v
+
+
+def _replica_bin_delay_cached(head, tr):
+    key = (head.pulse.tobytes(), int(head.raw["u32_b"]), int(head_fs(head)))
+    with _CACHE_LOCK:
+        v = _DELAY_CACHE.get(key)
+        if v is not None:
+            _DELAY_CACHE.move_to_end(key)
+            return v
+    v = replica_bin_delay(head, tr)
+    with _CACHE_LOCK:
+        _DELAY_CACHE[key] = v
+        while len(_DELAY_CACHE) > 32:
+            _DELAY_CACHE.popitem(last=False)
+    return v
+
+
 def replica_bin_delay(head, tr):
     """Per-bin delay (in units of the scale) and scale (s), from the replica spectrogram."""
     dec = _decimation(head, tr)
     rep = head.pulse.real.astype(F32)
     n = rep.size // dec
     x = np.concatenate([np.zeros(N_BEAMS, F32), rep[0:n * dec:dec], np.zeros(N_BEAMS, F32)])
-    w = hann_window(N_FFT).astype(F32)
+    w = _hann_f32(N_FFT)
     hop = x.size // n
-    power = np.zeros((N_BEAMS, n), F32)
-    for k in range(n):
-        seg = np.zeros(N_FFT, F32)
-        s = x[k * hop:k * hop + N_FFT]
-        seg[:s.size] = s
-        power[:, k] = np.abs(np.fft.rfft(seg * w)[1:N_BEAMS + 1]) ** 2
+    need = (n - 1) * hop + N_FFT
+    xp = x if x.size >= need else np.pad(x, (0, need - x.size))
+    seg = np.lib.stride_tricks.as_strided(xp, shape=(n, N_FFT), strides=(hop * xp.strides[0], xp.strides[0]))
+    power = (np.abs(np.fft.rfft(seg * w, axis=1)[:, 1:N_BEAMS + 1]) ** 2).T
     scale = (rep.size / head.raw["u32_b"]) / n
     return power.argmax(1) - n, scale
 
@@ -106,28 +151,37 @@ def centered_signal(head, ping, t):
     return x
 
 
+def _signal_len(head, ping, t):
+    n_sig = ping.signals[t].size
+    if getattr(ping, "pad_to_window", True):
+        return max(n_sig, expected_samples(head, ping, head.transducers[t]))
+    return n_sig
+
+
+def _sector_profile_fast(head, ping, t, frames, w, gain, idx, ok):
+    x = centered_signal(head, ping, t)
+    hop = x.size // frames
+    need = (frames - 1) * hop + N_FFT
+    xp = x if x.size >= need else np.pad(x, (0, need - x.size))
+    seg = np.lib.stride_tricks.as_strided(xp, shape=(frames, N_FFT), strides=(hop * xp.strides[0], xp.strides[0]))
+    mag = np.abs(np.fft.rfft(seg * w, axis=1)[:, 1:N_BEAMS + 1]).astype(F32) * gain   # frames x beams
+    mag = np.clip(mag, F32(0.0), F32(65535.0)).astype(np.uint16)
+    out = np.zeros(N_BEAMS * frames, np.uint16)
+    out[idx[ok]] = mag[ok]
+    return out.reshape(N_BEAMS, frames)
+
+
 def sector_profile(head, ping, t, frames, frame_rate):
     """u16 profile (beams x frames) of transducer t"""
     tr = head.transducers[t]
-    x = centered_signal(head, ping, t)
-    w = hann_window(N_FFT).astype(F32)
-    gain = beam_gain(head.normalization).astype(F32)
-    delay, scale = replica_bin_delay(head, tr)
+    w = _hann_f32(N_FFT)
+    gain = _beam_gain_cached(head.normalization)
+    delay, scale = _replica_bin_delay_cached(head, tr)
     shift = np.rint(delay * scale * frame_rate).astype(np.int64)
-    hop = x.size // frames
-    seg = np.zeros((frames, N_FFT), F32)
-    for k in range(frames):
-        s = x[k * hop:k * hop + N_FFT]
-        seg[k, :s.size] = s
-    mag = np.abs(np.fft.rfft(seg * w, axis=1)[:, 1:N_BEAMS + 1]).astype(F32) * gain   # frames x beams
-    mag = np.minimum(mag, F32(65535.0)).astype(np.int64)
-    out = np.zeros(N_BEAMS * frames, np.uint16)
-    base = frames * np.arange(N_BEAMS) - shift
-    for k in range(frames):           # outer frame, inner bin
-        idx = base + k
-        ok = (idx >= 0) & (idx < out.size)
-        out[idx[ok]] = mag[k, ok]
-    return out.reshape(N_BEAMS, frames)
+    base = frames * np.arange(N_BEAMS, dtype=np.int64) - shift
+    idx = base[None, :] + np.arange(frames, dtype=np.int64)[:, None]
+    ok = (idx >= 0) & (idx < N_BEAMS * frames)
+    return _sector_profile_fast(head, ping, t, frames, w, gain, idx, ok)
 
 
 def _sector_limits(head, tr):
@@ -144,7 +198,9 @@ def rtheta_geometry(head, ping):
     """Frames, frame rate, start (s), resolution, number of rows and angular grid of the image."""
     fs = head_fs(head)
     hop = auto_hop(ping.range_start, ping.range_stop)
-    frames = centered_signal(head, ping, 0).size // hop
+    frames = _signal_len(head, ping, 0) // hop
+    if frames <= 0:
+        raise ValueError("ping signal too short for range window")
     frame_rate = fs / hop
     pulse_duration = F32(head.pulse.size) / F32(head.raw["u32_b"])
     start = F32(2.0 * ping.range_start / head.sound_speed) + (F32(N_FFT // 2) / F32(fs) - pulse_duration)
@@ -186,8 +242,11 @@ def rtheta_map(head, ping, geo, X=None, Y=None):
     c, d = F32(head.sound_speed), F32(head.raw["f_a"])
     rmin, rmax = F32(head.range_min), F32(head.range_max)
     n = len(head.transducers)
-    cand = []                                          # per sector: (valid, beam, frame, radius)
-    for tr in head.transducers:
+    ok_all = np.empty((n, H, W), bool)
+    beam_all = np.empty((n, H, W), np.int16)
+    frame_all = np.empty((n, H, W), np.int32)
+    fs = F32(head_fs(head))
+    for i, tr in enumerate(head.transducers):
         s, lo, hi = _sector_limits(head, tr)
         rot = F32(np.deg2rad(tr.rotation[2]))
         dx, dy = X - F32(tr.position[0]), Y - F32(tr.position[1])
@@ -195,24 +254,38 @@ def rtheta_map(head, ping, geo, X=None, Y=None):
         yr = np.sin(rot) * dx + np.cos(rot) * dy
         rl = np.sqrt(xr * xr + yr * yr)
         ang = np.arctan2(xr, yr).astype(F32)
-        fs = F32(head_fs(head))
         with np.errstate(all="ignore"):
             f = c / (F32(4.0) * d * np.sin(s * ang).astype(F32))
             beam = N_BEAMS - np.rint((f - fs / 2) / (fs / N_FFT))
         frame = np.rint(rl / geo["res"]) - geo["frame_shift"]
-        ok = (rl >= rmin) & (rl <= rmax) & (ang >= lo) & (ang <= hi) & (beam > 0) & (beam < N_BEAMS) \
+        ok_all[i] = (rl >= rmin) & (rl <= rmax) & (ang >= lo) & (ang <= hi) & (beam > 0) & (beam < N_BEAMS) \
             & (frame >= 0) & (frame < geo["frames"])
-        cand.append((ok, np.nan_to_num(beam).astype(np.int64), frame.astype(np.int64), rl))
-    # Scan: per row, start at the last sector (even row) or the first (odd row);
-    # for each pixel walk the sectors circularly from the start point and keep up to 2; the start
-    # point becomes the last sector found.
-    ok_all = np.stack([cd[0] for cd in cand])           # n x H x W
-    beam_all = np.stack([cd[1] for cd in cand])
-    frame_all = np.stack([cd[2] for cd in cand])
+        beam_all[i] = np.clip(np.nan_to_num(beam, nan=0.0, posinf=0.0, neginf=0.0), -1, N_BEAMS).astype(np.int16)
+        frame_all[i] = frame.astype(np.int32)
+    # Scan: per pixel keep up to 2 valid sectors; vectorized when at most 2 sectors overlap (the
+    # common case, where the blending weights are symmetric in slot order), falling back to the
+    # row-stateful circular scan only on rows with >2 simultaneous sectors.
     ent = np.full((H, W, 2), -1, np.int64)
     beams = np.zeros((H, W, 2), np.int64)
-    count = np.zeros((H, W), np.int64)
-    for r in range(H):
+    c_sum = ok_all.sum(0)
+    count = np.minimum(c_sum, 2).astype(np.int64)
+    m1 = c_sum >= 1
+    if np.any(m1):
+        rr, cc = np.nonzero(m1)
+        t0 = np.argmax(ok_all[:, rr, cc], axis=0)
+        b0 = beam_all[t0, rr, cc].astype(np.int64)
+        f0 = frame_all[t0, rr, cc].astype(np.int64)
+        ent[rr, cc, 0] = (t0 << 22) + f0 * N_BEAMS + b0
+        beams[rr, cc, 0] = b0
+    m2 = c_sum == 2
+    if np.any(m2):
+        rr, cc = np.nonzero(m2)
+        t1 = (n - 1) - np.argmax(ok_all[::-1, rr, cc], axis=0)
+        b1 = beam_all[t1, rr, cc].astype(np.int64)
+        f1 = frame_all[t1, rr, cc].astype(np.int64)
+        ent[rr, cc, 1] = (t1 << 22) + f1 * N_BEAMS + b1
+        beams[rr, cc, 1] = b1
+    for r in np.flatnonzero((c_sum > 2).any(1)):
         start = n - 1 if r % 2 == 0 else 0
         okr = ok_all[:, r, :]
         for col in np.where(okr.any(0))[0]:
@@ -222,8 +295,8 @@ def rtheta_map(head, ping, geo, X=None, Y=None):
                 if t >= n:
                     t = 0
                 if okr[t, col]:
-                    ent[r, col, found] = (t << 22) + frame_all[t, r, col] * N_BEAMS + beam_all[t, r, col]
-                    beams[r, col, found] = beam_all[t, r, col]
+                    ent[r, col, found] = (t << 22) + int(frame_all[t, r, col]) * N_BEAMS + int(beam_all[t, r, col])
+                    beams[r, col, found] = int(beam_all[t, r, col])
                     found += 1
                     start = t
                     if found > 1:
@@ -231,15 +304,18 @@ def rtheta_map(head, ping, geo, X=None, Y=None):
                 t += 1
             count[r, col] = found
     # weights: beam favoured by the normalized range; near=0, far=128, exponents 1
-    radius = np.sqrt(X * X + Y * Y)
-    byte_r = (np.rint(F32(256.0) * (radius / rmax)).astype(np.int64)) & 0xFF
-    fav = (byte_r.astype(F32) * F32(1.0 / 256.0) * F32(128.0)).astype(np.int64)
-    diff = (beams & 0xFF) - fav[..., None]
-    diff[diff == 0] = 1
-    w = F32(1.0) / np.abs(diff).astype(F32)           # 1/|d| in float32
-    inv = F32(1.0) / w.sum(-1, keepdims=True).astype(F32)
-    # product in extended precision (x87) and truncation (rounding mode = truncate)
-    weights = np.trunc(32.0 * w.astype(np.float64) * inv.astype(np.float64)).astype(np.int64)
+    weights = np.zeros((H, W, 2), np.int64)
+    two = count == 2
+    if np.any(two):
+        radius = np.sqrt(X[two] * X[two] + Y[two] * Y[two])
+        byte_r = (np.rint(F32(256.0) * (radius / rmax)).astype(np.int64)) & 0xFF
+        fav = (byte_r.astype(F32) * F32(1.0 / 256.0) * F32(128.0)).astype(np.int64)
+        diff = (beams[two] & 0xFF) - fav[:, None]
+        diff[diff == 0] = 1
+        w = F32(1.0) / np.abs(diff).astype(F32)           # 1/|d| in float32
+        inv = F32(1.0) / w.sum(-1, keepdims=True).astype(F32)
+        # product in extended precision (x87) and truncation (rounding mode = truncate)
+        weights[two] = np.trunc(32.0 * w.astype(np.float64) * inv.astype(np.float64)).astype(np.int64)
     return ent, count, weights
 
 
@@ -258,6 +334,22 @@ def sector_box(head, n_points=2001):
     return xs.min(), xs.max(), ys.min(), ys.max()
 
 
+def _sector_box_cached(head, n_points=2001):
+    trs = tuple((t.high_freq, t.low_freq, t.flags, tuple(t.position), tuple(t.rotation)) for t in head.transducers)
+    key = (head.sound_speed, float(head.raw["f_a"]), float(head.range_min), float(head.range_max), trs, n_points)
+    with _CACHE_LOCK:
+        v = _BOX_CACHE.get(key)
+        if v is not None:
+            _BOX_CACHE.move_to_end(key)
+            return v
+    v = sector_box(head, n_points)
+    with _CACHE_LOCK:
+        _BOX_CACHE[key] = v
+        while len(_BOX_CACHE) > 32:
+            _BOX_CACHE.popitem(last=False)
+    return v
+
+
 def xy_geometry(head, ping, crop=False):
     """Size, origin and pixel coordinates of the XY (fan) image.
     crop=True keeps only the window of pixels within the ping's stop range (the full image covers
@@ -265,7 +357,7 @@ def xy_geometry(head, ping, crop=False):
     geo = rtheta_geometry(head, ping)
     res = geo["res"]
     if mapping_method(head) == 1:
-        xmin, xmax, ymin, ymax = sector_box(head)
+        xmin, xmax, ymin, ymax = _sector_box_cached(head)
     else:                                # method 0
         half = geo["fov"][1]
         xmax = float(np.sin(half) * head.range_max)
@@ -280,17 +372,18 @@ def xy_geometry(head, ping, crop=False):
         r0, c0 = max(origin_row - k, 0), max(origin_col - k, 0)
         rows, cols = min(origin_row + k + 1, rows) - r0, min(origin_col + k + 1, cols) - c0
         origin_row, origin_col = origin_row - r0, origin_col - c0
-    cc = np.arange(cols)[None, :]
-    rr = np.arange(rows)[:, None]
-    X = ((cc - origin_col) * res).astype(F32) * np.ones((rows, 1), F32)
-    Y = ((origin_row - rr) * res).astype(F32) * np.ones((1, cols), F32)
+    x1d = ((np.arange(cols) - origin_col) * res).astype(F32)
+    y1d = ((origin_row - np.arange(rows)) * res).astype(F32)
+    X = np.broadcast_to(x1d[None, :], (rows, cols))
+    Y = np.broadcast_to(y1d[:, None], (rows, cols))
     return dict(geo, rows_xy=rows, cols_xy=cols, origin_col=origin_col, origin_row=origin_row, X=X, Y=Y)
 
 
 def rtheta(head, ping, smooth=True):
     """u16 R-Theta image (3x3 filter included; smooth=False skips the filter)."""
     geo = rtheta_geometry(head, ping)
-    return _render(head, ping, geo, *rtheta_coordinates(geo), smooth=smooth), geo
+    grid_id = ("rtheta", int(geo["rows"]), int(geo["cols"]), tuple(float(v) for v in geo["fov"]))
+    return _render(head, ping, geo, None, None, smooth=smooth, grid_id=grid_id), geo
 
 
 def xy(head, ping, smooth=True, crop=False):
@@ -298,7 +391,8 @@ def xy(head, ping, smooth=True, crop=False):
     smooth=False skips the 3x3 mean ; crop=True renders only the
     window within the ping's stop range (much faster when the range is short, see xy_geometry)."""
     geo = xy_geometry(head, ping, crop)
-    return _render(head, ping, geo, geo["X"], geo["Y"], smooth=smooth), geo
+    grid_id = ("xy", int(geo["rows_xy"]), int(geo["cols_xy"]), int(geo["origin_row"]), int(geo["origin_col"]))
+    return _render(head, ping, geo, geo["X"], geo["Y"], smooth=smooth, grid_id=grid_id), geo
 
 
 def mapping_method(head):
@@ -362,24 +456,29 @@ _MAPS_MAX = 4
 _MAPS_LOCK = threading.Lock()   # the window and the acquisition thread (NPZ) render at the same time
 
 
-def _map_key(head, geo, X, Y):
+def _map_key(head, geo, X, Y, grid_id=None):
     h = hashlib.blake2b(digest_size=16)
     trs = tuple((t.index, t.high_freq, t.low_freq, t.flags, tuple(t.position), tuple(t.rotation), t.oriented)
                 for t in head.transducers)
-    h.update(repr((mapping_method(head), head.sound_speed, float(head.raw["f_a"]), float(head.range_min),
-                   float(head.range_max), trs, float(geo["res"]), int(geo["frames"]), X.shape)).encode())
-    for v in (geo["frame_shift"], geo["ranges"], geo["angles"], X, Y):
-        h.update(np.ascontiguousarray(v).tobytes())
+    shape = (int(geo["rows"]), int(geo["cols"])) if X is None else X.shape
+    h.update(repr((mapping_method(head), head.sound_speed, int(head_fs(head)), float(head.raw["f_a"]),
+                   float(head.range_min), float(head.range_max), trs, float(geo["res"]), int(geo["frames"]),
+                   int(geo["frame_shift"]), shape, grid_id)).encode())
+    if grid_id is None:
+        for v in (geo["ranges"], geo["angles"], X, Y):
+            h.update(np.ascontiguousarray(v).tobytes())
     return h.digest()
 
 
-def _map(head, ping, geo, X, Y):
-    """(index into the concatenated profiles for the 2 entries, count, weights), cached."""
-    key = _map_key(head, geo, X, Y)
+def _map(head, ping, geo, X, Y, grid_id=None):
+    """Precomputed flat active pixel lookup tables for fast rendering, cached."""
+    key = _map_key(head, geo, X, Y, grid_id)
     with _MAPS_LOCK:
         if key in _MAPS:
             _MAPS.move_to_end(key)
             return _MAPS[key]
+    if X is None:
+        X, Y = rtheta_coordinates(geo)
     if mapping_method(head) == 1:
         ent, count, weights = rtheta_map(head, ping, geo, X, Y)
     else:
@@ -391,8 +490,16 @@ def _map(head, ping, geo, X, Y):
         t = np.maximum(e >> 22, 0)
         idx = e & 0x3FFFFF
         g = t * (N_BEAMS * F) + (idx % N_BEAMS) * F + idx // N_BEAMS     # profile t, beam, frame
-        gs.append(np.where((e >= 0) & (t < n_tr), g, null))
-    value = (gs[0], gs[1], count, weights)
+        gs.append(np.where((e >= 0) & (t < n_tr), g, null).astype(np.int32).ravel())
+    c_flat = count.ravel()
+    idx1 = np.flatnonzero(c_flat == 1)
+    idx2 = np.flatnonzero(c_flat == 2)
+    g0_1 = gs[0][idx1]
+    g0_2 = gs[0][idx2]
+    g1_2 = gs[1][idx2]
+    w0_2 = (weights[..., 0].ravel()[idx2] / F32(32.0)).astype(F32)
+    w1_2 = (weights[..., 1].ravel()[idx2] / F32(32.0)).astype(F32)
+    value = (X.shape, idx1, g0_1, idx2, g0_2, g1_2, w0_2, w1_2)
     with _MAPS_LOCK:
         _MAPS[key] = value
         while len(_MAPS) > _MAPS_MAX:
@@ -400,24 +507,42 @@ def _map(head, ping, geo, X, Y):
     return value
 
 
-def _render(head, ping, geo, X, Y, smooth=True):
+def _render(head, ping, geo, X, Y, smooth=True, grid_id=None):
     F = geo["frames"]
-    profiles = [sector_profile(head, ping, t, F, geo["frame_rate"]) for t in range(len(head.transducers))]
-    g0, g1, count, weights = _map(head, ping, geo, X, Y)
-    allp = np.concatenate([p.ravel() for p in profiles] + [np.zeros(1, np.uint16)]).astype(np.float32)
-    v0, v1 = allp[g0], allp[g1]
-    img = np.where(count == 1, v0, 0).astype(np.int64)
-    two = count == 2
-    acc = (v0 * (weights[..., 0] / F32(32.0))).astype(np.int64) + (v1 * (weights[..., 1] / F32(32.0))).astype(np.int64)
-    img[two] = acc[two] & 0xFFFF
-    img = img.astype(np.uint16)
+    n_tr = len(head.transducers)
+    if n_tr:
+        w = _hann_f32(N_FFT)
+        gain = _beam_gain_cached(head.normalization)
+        delay, scale = _replica_bin_delay_cached(head, head.transducers[0])
+        shift = np.rint(delay * scale * geo["frame_rate"]).astype(np.int64)
+        base = F * np.arange(N_BEAMS, dtype=np.int64) - shift
+        idx = base[None, :] + np.arange(F, dtype=np.int64)[:, None]
+        ok = (idx >= 0) & (idx < N_BEAMS * F)
+        profiles = [_sector_profile_fast(head, ping, t, F, w, gain, idx, ok) for t in range(n_tr)]
+    else:
+        profiles = []
+    shape, idx1, g0_1, idx2, g0_2, g1_2, w0_2, w1_2 = _map(head, ping, geo, X, Y, grid_id)
+    allp_u16 = np.concatenate([p.ravel() for p in profiles] + [np.zeros(1, np.uint16)])
+    img = np.zeros(shape[0] * shape[1], np.uint16)
+    img[idx1] = allp_u16[g0_1]
+    if idx2.size:
+        allp_f32 = allp_u16.astype(F32)
+        acc = (allp_f32[g0_2] * w0_2).astype(np.int32) + (allp_f32[g1_2] * w1_2).astype(np.int32)
+        img[idx2] = (acc & 0xFFFF).astype(np.uint16)
+    img = img.reshape(shape)
     return box3x3(img) if smooth else img
 
 
 def box3x3(img):
-    """3x3 mean: integer sum of the 9 neighbours / 9; borders copied."""
-    a = img.astype(np.int64)
+    """3x3 mean: integer sum of the 9 neighbours / 9; borders copied (separable 2-pass)."""
     out = img.copy()
-    s = sum(a[1 + dr:a.shape[0] - 1 + dr, 1 + dc:a.shape[1] - 1 + dc] for dr in (-1, 0, 1) for dc in (-1, 0, 1))
+    h, w = img.shape
+    if h < 3 or w < 3:
+        return out
+    a = img.astype(np.int32)
+    horiz = a[:, 0:w - 2] + a[:, 1:w - 1]
+    horiz += a[:, 2:w]
+    s = horiz[0:h - 2, :] + horiz[1:h - 1, :]
+    s += horiz[2:h, :]
     out[1:-1, 1:-1] = (s // 9).astype(img.dtype)
     return out
