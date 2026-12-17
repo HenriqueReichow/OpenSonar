@@ -32,7 +32,11 @@ def stamp_of(t):
     """Unix time (s, float) → builtin_interfaces/Time."""
     from builtin_interfaces.msg import Time
     sec = math.floor(t)
-    return Time(sec=int(sec), nanosec=int(round((t - sec) * 1e9)) % 1000000000)
+    ns = int(round((t - sec) * 1e9))
+    if ns >= 1_000_000_000:
+        sec += 1
+        ns -= 1_000_000_000
+    return Time(sec=int(sec), nanosec=ns)
 
 
 def decode_b64(s, dtype):
@@ -138,6 +142,7 @@ class SonarNode(Node):
                 self.service_proc.wait(5)
             except Exception:  # noqa: BLE001
                 self.service_proc.kill()
+                self.service_proc.wait(5)
 
     def _setup(self, g, host):
         self.sub = Subscription(f"tcp://{host}:{g('pub_port')}")
@@ -177,13 +182,21 @@ class SonarNode(Node):
             options["system_type"] = int(g("system_type"))
         self.connect(g("source"), **options)
         self.apply_settings(g("range"), g("gain"), g("tvg"))
+        self._state_lock = threading.Lock()
         self.frames = self.info.get("sonar_type") in ("aris", "ddf", "oculus", "glf")  # beamformed frames instead of raw signal
         if self.frames:
             for h in self.heads:
-                self.pubs.pop(("raw", h), None)
+                pub = self.pubs.pop(("raw", h), None)
+                if pub is not None:
+                    self.destroy_publisher(pub)
         else:
             for h in self.heads:
-                self.pubs.pop(("frame", h), None)
+                pub = self.pubs.pop(("frame", h), None)
+                if pub is not None:
+                    self.destroy_publisher(pub)
+        for h in self.heads:
+            if ("info", h) in self.pubs:
+                self.publish_info(h)
         wants_rtheta = (self.frames and self.want["raw"]) or self.sim_type is not None
         kinds = (["xy"] if self.want["image"] else []) + (["rtheta"] if wants_rtheta else [])
         speed = None if self.info["live"] or g("replay_speed") <= 0 else float(g("replay_speed"))
@@ -281,36 +294,44 @@ class SonarNode(Node):
             self.publish_info(h, m)
 
     def ping_rate(self, h):
-        t = self.rates.get(h, [])
+        now = time.time()
+        with self._state_lock:
+            t = [x for x in self.rates.get(h, []) if now - x < 5.0]
+            self.rates[h] = t
         return (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 0.0
 
     def publish_info(self, h, m=None):
-        cfg, hd = self.config[h], self.info["heads"][h]
-        angles = -np.asarray(cfg.get("beam_angles", []), np.float32)          # opensonar: + right → ROS: + left
-        msg = SonarInfo(header=Header(stamp=self.get_clock().now().to_msg(), frame_id=f"{self.frame_prefix}{h}"),
-                        serial=self.info["serial"], sonar_model=self.info["model"], firmware=self.firmware, head=h,
-                        head_model=hd["model"], center_freq=int(hd.get("center_freq") or 0),
-                        beams=int(cfg.get("beams", 0)), beam_angles=angles.tolist(),
-                        field_of_view=float(abs(angles[-1] - angles[0])) if angles.size else 0.0,
-                        range_min_limit=float(hd["limits"][0]), range_max_limit=float(hd["limits"][1]),
-                        config_id=cfg["config_id"], ping_rate=float(self.ping_rate(h)))
-        if "sample_rate" in cfg:                    # raw-signal heads: what is needed to reprocess them
-            pulse = decode_b64(cfg["pulse"], "<c8")
-            msg.sample_rate, msg.pulse_sample_rate = int(cfg["sample_rate"]), int(cfg["pulse_sample_rate"])
-            msg.element_spacing, msg.mapping_method = float(cfg["element_spacing"]), int(cfg["mapping_method"])
-            msg.transducers = transducers_msg(cfg)
-            msg.pulse_real = array("f", pulse.real.astype("<f4").tobytes())
-            msg.pulse_imag = array("f", pulse.imag.astype("<f4").tobytes())
-            msg.normalization = array("f", decode_b64(cfg["normalization"], "<f4").tobytes())
-        if m is not None:
-            msg.range_start, msg.range_stop = float(m["range_start"]), float(m["range_stop"])
-            msg.range_bins, msg.range_resolution = int(m.get("bins", 0)), float(m.get("res", 0.0))
-            msg.bin_range_near, msg.bin_range_far = float(m.get("bin_near", 0.0)), float(m.get("bin_far", 0.0))
-            msg.sound_speed, msg.gain, msg.tvg = (float(m.get(k) or 0.0) for k in ("sound_speed", "gain", "tvg"))
-        else:
-            msg.sound_speed, msg.gain, msg.tvg = float(cfg["sound_speed"]), float(hd.get("gain") or 0), float(hd.get("tvg") or 0)
-        self.info_rate[h] = msg.ping_rate
-        self.pubs[("info", h)].publish(msg)
+        with self._state_lock:
+            cfg, hd = self.config[h], self.info["heads"][h]
+            angles = -np.asarray(cfg.get("beam_angles", []), np.float32)      # opensonar: + right → ROS: + left
+            t_list = self.rates.get(h, [])
+            now = time.time()
+            t_recent = [x for x in t_list if now - x < 5.0]
+            rate = (len(t_recent) - 1) / (t_recent[-1] - t_recent[0]) if len(t_recent) > 1 and t_recent[-1] > t_recent[0] else 0.0
+            msg = SonarInfo(header=Header(stamp=self.get_clock().now().to_msg(), frame_id=f"{self.frame_prefix}{h}"),
+                            serial=self.info["serial"], sonar_model=self.info["model"], firmware=self.firmware, head=h,
+                            head_model=hd["model"], center_freq=int(hd.get("center_freq") or 0),
+                            beams=int(cfg.get("beams", 0)), beam_angles=angles.tolist(),
+                            field_of_view=float(abs(angles[-1] - angles[0])) if angles.size else 0.0,
+                            range_min_limit=float(hd["limits"][0]), range_max_limit=float(hd["limits"][1]),
+                            config_id=cfg["config_id"], ping_rate=float(rate))
+            if "sample_rate" in cfg:                    # raw-signal heads: what is needed to reprocess them
+                pulse = decode_b64(cfg["pulse"], "<c8")
+                msg.sample_rate, msg.pulse_sample_rate = int(cfg["sample_rate"]), int(cfg["pulse_sample_rate"])
+                msg.element_spacing, msg.mapping_method = float(cfg["element_spacing"]), int(cfg["mapping_method"])
+                msg.transducers = transducers_msg(cfg)
+                msg.pulse_real = array("f", pulse.real.astype("<f4").tobytes())
+                msg.pulse_imag = array("f", pulse.imag.astype("<f4").tobytes())
+                msg.normalization = array("f", decode_b64(cfg["normalization"], "<f4").tobytes())
+            if m is not None:
+                msg.range_start, msg.range_stop = float(m["range_start"]), float(m["range_stop"])
+                msg.range_bins, msg.range_resolution = int(m.get("bins", 0)), float(m.get("res", 0.0))
+                msg.bin_range_near, msg.bin_range_far = float(m.get("bin_near", 0.0)), float(m.get("bin_far", 0.0))
+                msg.sound_speed, msg.gain, msg.tvg = (float(m.get(k) or 0.0) for k in ("sound_speed", "gain", "tvg"))
+            else:
+                msg.sound_speed, msg.gain, msg.tvg = float(cfg["sound_speed"]), float(hd.get("gain") or 0), float(hd.get("tvg") or 0)
+            self.info_rate[h] = msg.ping_rate
+            self.pubs[("info", h)].publish(msg)
 
     def _event(self, e):
         rec = e.get("recorded_pings")
@@ -369,7 +390,7 @@ class SonarNode(Node):
     # --- shutdown ---
     def close(self):
         self._stop.set()
-        self._thread.join(2)
+        self._thread.join(5)
         try:
             if self.service_proc is not None:
                 self.cmd.call("quit", timeout=5.0)            # our own service: stop it (closes any recording)
@@ -379,7 +400,9 @@ class SonarNode(Node):
         except Exception:  # noqa: BLE001
             if self.service_proc is not None:
                 self.service_proc.kill()
-        self.sub.close()
+                self.service_proc.wait(5)
+        if not self._thread.is_alive():
+            self.sub.close()
         self.cmd.close()
 
 

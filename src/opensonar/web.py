@@ -10,9 +10,12 @@ The service has no authentication, so neither has this page: keep it on the vehi
 """
 import json
 import os
+import re
 import shutil
+import signal
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from . import __version__
 from .client import Client, ServerError
@@ -49,10 +52,11 @@ range (m) <input type="number" id="range" step="0.5"><button onclick="setRange()
 <section><h2>STATUS</h2><div id="err"></div><pre id="status"></pre></section>
 <section><h2>RECORDINGS</h2><div id="files"></div></section></main><script>
 const $=id=>document.getElementById(id);
-async function cmd(c,args){const r=await fetch('api/'+c,{method:'POST',body:JSON.stringify(args||{})});
+async function cmd(c,args){const r=await fetch('api/'+c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(args||{})});
  const j=await r.json();$('err').textContent=j.ok?'':j.error;if(c=='connect'||c=='heads')showHeads(j);refresh();return j}
-function showHeads(j){if(!j.heads)return;$('heads').innerHTML=j.heads.map(h=>
- `<label><input type="checkbox" value="${h.index}" ${h.index==0?'checked':''}> ${h.index} ${h.model||''} ${h.center_freq?Math.round(h.center_freq/1000)+' kHz':''}</label>`).join('')}
+function showHeads(j){if(!j.heads)return;const box=$('heads');box.replaceChildren();for(const h of j.heads){
+ const lbl=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.value=String(h.index);
+ if(h.index==0)cb.checked=true;lbl.append(cb,` ${h.index} ${h.model||''} ${h.center_freq?Math.round(h.center_freq/1000)+' kHz':''}`);box.append(lbl)}}
 function heads(){return [...document.querySelectorAll('#heads input:checked')].map(e=>+e.value)}
 function connect(){cmd('connect',$('aris').checked?{source:$('ip').value||null,family:'aris'}:{source:$('ip').value||null})}
 function start(){cmd('start',{heads:heads().length?heads():[0]})}
@@ -62,15 +66,28 @@ async function refresh(){try{const s=await (await fetch('api/status')).json();
  $('status').textContent=`connected: ${s.connected?s.source+' (serial '+s.serial+')':'no'}\\npinging: ${s.running?'heads '+s.heads:'no'}`+
  `\\nrecording: ${s.record?s.record.path+' - '+s.record.pings+' pings, '+(s.record.bytes/1e6).toFixed(1)+' MB, '+s.record.elapsed.toFixed(0)+' s':'no'}`+
  (s.error?'\\nerror: '+s.error:'')+(s.warning?'\\nwarning: '+s.warning:'');
- const f=await (await fetch('files')).json();$('files').innerHTML=f.map(x=>
- `<div><a href="files/${encodeURIComponent(x.name)}">${x.name}</a> ${(x.bytes/1e6).toFixed(1)} MB</div>`).join('')||'none'}
+ const f=await (await fetch('files')).json();const box=$('files');box.replaceChildren();
+ if(!f.length){box.textContent='none'}else{for(const x of f){const d=document.createElement('div'),a=document.createElement('a');
+ a.href='files/'+encodeURIComponent(x.name);a.textContent=x.name;d.append(a,` ${(x.bytes/1e6).toFixed(1)} MB`);box.append(d)}}}
  catch(e){$('status').textContent='no answer: '+e}}
-refresh();setInterval(refresh,2000);cmd('heads');
+(async function loop(){await refresh();setTimeout(loop,2000)})();
 </script></body></html>"""
 
 
+MAX_BODY_BYTES = 65536
+
+
+def _safe_filename(name):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(str(name)))
+
+
 def handler(service, data_dir):
+    real_data = os.path.realpath(data_dir)
+    cmd_timeouts = {"connect": 25.0, "discover": 15.0, "stop": 20.0, "stop_record": 60.0}
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30.0
+
         def log_message(self, *a):
             pass
 
@@ -80,16 +97,21 @@ def handler(service, data_dir):
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _call(self, cmd, args):
             if cmd not in COMMANDS:
                 return 404, {"ok": False, "error": f"unknown command {cmd!r}"}
             try:
-                with Client(service, timeout=5.0) as c:
+                with Client(service, timeout=cmd_timeouts.get(cmd, 5.0)) as c:
                     return 200, {"ok": True, **c.call(cmd, **args)}
             except ServerError as e:
                 return 200, {"ok": False, "error": str(e)}
+            except Exception as e:  # noqa: BLE001 — e.g. zmq.ZMQError
+                return 502, {"ok": False, "error": str(e)}
 
         def do_GET(self):
             path = unquote(self.path.split("?")[0])
@@ -100,19 +122,41 @@ def handler(service, data_dir):
             elif path == "/api/status":
                 self._send(*self._call("status", {}))
             elif path == "/files":
-                names = sorted(n for n in os.listdir(data_dir) if n.lower().endswith(RECORDINGS))
-                self._send(200, [{"name": n, "bytes": os.path.getsize(os.path.join(data_dir, n))} for n in names])
-            elif path.startswith("/files/") and os.sep not in path[7:] and path[7:] not in ("", ".", ".."):
-                full = os.path.join(data_dir, path[7:])
-                if not os.path.isfile(full):
+                items = []
+                for n in sorted(os.listdir(data_dir)):
+                    if not n.lower().endswith(RECORDINGS):
+                        continue
+                    full = os.path.join(data_dir, n)
+                    try:
+                        if os.path.isfile(full):
+                            items.append({"name": n, "bytes": os.path.getsize(full)})
+                    except OSError:
+                        continue
+                self._send(200, items)
+            elif path.startswith("/files/"):
+                name = path[7:]
+                if (not name or name in (".", "..") or "/" in name or "\\" in name
+                        or any(ord(ch) < 32 for ch in name) or not name.lower().endswith(RECORDINGS)):
+                    return self._send(404, {"error": "not found"})
+                full = os.path.realpath(os.path.join(data_dir, name))
+                try:
+                    inside = os.path.commonpath([real_data, full]) == real_data
+                except ValueError:
+                    inside = False
+                if not inside or not os.path.isfile(full):
                     return self._send(404, {"error": "no such file"})
+                safe_name = _safe_filename(name)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(os.path.getsize(full)))
-                self.send_header("Content-Disposition", f'attachment; filename="{path[7:]}"')
+                self.send_header("Content-Disposition",
+                                 f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{quote(name)}")
                 self.end_headers()
-                with open(full, "rb") as f:
-                    shutil.copyfileobj(f, self.wfile)
+                try:
+                    with open(full, "rb") as f:
+                        shutil.copyfileobj(f, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             else:
                 self._send(404, {"error": "not found"})
 
@@ -120,12 +164,25 @@ def handler(service, data_dir):
             path = self.path.split("?")[0]
             if not path.startswith("/api/"):
                 return self._send(404, {"error": "not found"})
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host")
+            if origin and host and origin.split("://", 1)[-1].split("/", 1)[0] != host:
+                return self._send(403, {"ok": False, "error": "cross-origin request rejected"})
             try:
-                args = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send(400, {"ok": False, "error": "invalid Content-Length"})
+            if length < 0 or length > MAX_BODY_BYTES:
+                return self._send(413, {"ok": False, "error": "body too large"})
+            try:
+                args = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 return self._send(400, {"ok": False, "error": "body is not JSON"})
+            if not isinstance(args, dict):
+                return self._send(400, {"ok": False, "error": "body must be a JSON object"})
             if path[5:] == "record":                       # recordings always go into the data folder
-                args["path"] = os.path.join(data_dir, os.path.basename(str(args.get("path", ""))) or "recording")
+                safe = _safe_filename(args.get("path", "")).strip("._") or "recording"
+                args["path"] = os.path.join(data_dir, safe)
             self._send(*self._call(path[5:], args))
     return Handler
 
@@ -135,9 +192,15 @@ def run(port=9450, bind="0.0.0.0", service="tcp://127.0.0.1:4545", data_dir=".",
     os.makedirs(data_dir, exist_ok=True)
     httpd = ThreadingHTTPServer((bind, port), handler(service, data_dir))
     out(f"opensonar web: http://{bind}:{httpd.server_port}/ (service {service}, recordings in {data_dir})")
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown, daemon=True).start())
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         httpd.server_close()
