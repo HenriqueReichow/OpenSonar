@@ -80,6 +80,20 @@ class TestMessages(unittest.TestCase):
         self.assertTrue(np.array_equal(p.signals[0], i0) and np.array_equal(p.signals_q[0], q0))
         self.assertTrue(np.array_equal(p.signals[1], i1) and p.signals_q[1].size == 0)
 
+    def test_ping_without_window_attrs(self):
+        """P900-130 (fw 6262) omits WindowStart/WindowStop on <Ping>; derive from head window + Samples."""
+        cfg = HeadConfig("P900-130", 0.62, 100.0, 10.0, 0.25, 900000, 1540,
+                         np.zeros(1, np.complex64), np.ones(128, np.float32), {"u32_a": 1200000})
+        cfg.window_start, cfg.window_stop = 1.0, 10.0
+        cfg.transducers = [Transducer(0, 1200000, 600000, 0)]
+        samples = np.full(14025, 2048, dtype=np.uint16)
+        ping = ET.Element("Ping", Head="0", Number="0", Timestamp="165.329")
+        d = ET.SubElement(ping, "Data", Samples="14025")
+        ET.SubElement(d, "Transducer", ID="0", Attachment="0", ByteOrder="LITTLE")
+        p = net.ping_from_xml(ping, [samples.astype("<u2").tobytes()], cfg, clock_offset=0.0)
+        self.assertAlmostEqual(p.range_start, 1.0, places=3)
+        self.assertAlmostEqual(p.range_stop, 10.0, places=2)
+
     def test_no_connection(self):
         s = socket.socket()
         s.bind(("127.0.0.1", 0))

@@ -4,6 +4,7 @@ data is already an image on a range × beam angle grid.
 """
 import os
 import struct
+import threading
 
 import numpy as np
 
@@ -133,29 +134,35 @@ def read_frame_header(data):
 # live data: each ping of a frame fires 16 beams; this is the beam (in units of pings) of each channel
 _CHANNEL_BEAM = np.array([10, 2, 14, 6, 8, 0, 12, 4, 11, 3, 15, 7, 9, 1, 13, 5])
 _PINGS_PER_FRAME = {1: 3, 3: 6, 6: 4, 9: 8}
+_INV_CHANNEL_BEAM = np.argsort(_CHANNEL_BEAM)
 
 
-def _order(ping_mode, n_samples):
-    """Index in the ordered (samples × beams) array of each byte as it arrives unordered."""
+def _pings_for(ping_mode):
     pings = _PINGS_PER_FRAME.get(ping_mode)
     if pings is None:
         raise ArisError(f"ping mode {ping_mode} cannot be reordered")
-    n_beams = 16 * pings
-    p, s, c = np.meshgrid(np.arange(pings), np.arange(n_samples), np.arange(16), indexing="ij")
-    return (s * n_beams + p + _CHANNEL_BEAM[c] * pings).ravel()
+    return pings
 
 
 def reorder(data, ping_mode, n_samples):
     """Unordered live bytes → ordered (samples × beams) array."""
-    data = np.frombuffer(data, np.uint8)
-    out = np.empty(data.size, np.uint8)
-    out[_order(ping_mode, n_samples)] = data
-    return out.reshape(n_samples, -1)
+    pings = _pings_for(ping_mode)
+    n_beams = 16 * pings
+    arr = np.frombuffer(data, np.uint8)
+    if arr.size != n_samples * n_beams:
+        raise ArisError(f"expected {n_samples * n_beams} bytes, got {arr.size}")
+    return np.ascontiguousarray(
+        arr.reshape(pings, n_samples, 16).transpose(1, 2, 0)[:, _INV_CHANNEL_BEAM, :]
+    ).reshape(n_samples, n_beams)
 
 
 def unorder(ordered, ping_mode):
     """Inverse of reorder: ordered (samples × beams) array → bytes as the sonar sends them."""
-    return ordered.ravel()[_order(ping_mode, ordered.shape[0])].tobytes()
+    pings = _pings_for(ping_mode)
+    n_samples = ordered.shape[0]
+    return np.ascontiguousarray(
+        ordered.reshape(n_samples, 16, pings)[:, _CHANNEL_BEAM, :].transpose(2, 0, 1)
+    ).tobytes()
 
 
 def beam_angles_for(h):
@@ -182,31 +189,42 @@ class ArisFile:
 
     def __init__(self, path):
         self.path = path
+        self._lock = threading.Lock()
         self._f = open(path, "rb")
-        head = self._f.read(2 * HEADER_SIZE)
-        if len(head) < 2 * HEADER_SIZE or struct.unpack_from("<I", head, 0)[0] != SIGNATURE:
+        try:
+            head = self._f.read(2 * HEADER_SIZE)
+            if len(head) < 2 * HEADER_SIZE or struct.unpack_from("<I", head, 0)[0] != SIGNATURE:
+                raise ArisError(f"{path}: not a .aris file")
+            h = read_frame_header(head[HEADER_SIZE:])
+            self.n_beams = beams_from_ping_mode(h["ping_mode"])
+            self.n_samples = h["samples_per_beam"]
+            if self.n_samples <= 0:
+                raise ArisError(f"{path}: invalid samples_per_beam {self.n_samples}")
+            self.frame_size = HEADER_SIZE + self.n_beams * self.n_samples
+            self.n_frames = (os.path.getsize(path) - HEADER_SIZE) // self.frame_size
+            self.model = SYSTEM_TYPES.get(h["system_type"], f"type {h['system_type']}")
+            self.serial = h["serial"]
+            self.lens = lens_table(self.n_beams, h["system_type"], h["large_lens"])
+            # our convention: columns in increasing angle, so beam 0 (right-most, largest angle) goes last
+            self.beam_angles = beam_angles_for(h)
+            self.first = h
+        except Exception:
             self._f.close()
-            raise ArisError(f"{path}: not a .aris file")
-        h = read_frame_header(head[HEADER_SIZE:])
-        self.n_beams = beams_from_ping_mode(h["ping_mode"])
-        self.n_samples = h["samples_per_beam"]
-        self.frame_size = HEADER_SIZE + self.n_beams * self.n_samples
-        self.n_frames = (os.path.getsize(path) - HEADER_SIZE) // self.frame_size
-        self.model = SYSTEM_TYPES.get(h["system_type"], f"type {h['system_type']}")
-        self.serial = h["serial"]
-        self.lens = lens_table(self.n_beams, h["system_type"], h["large_lens"])
-        # our convention: columns in increasing angle, so beam 0 (right-most, largest angle) goes last
-        self.beam_angles = beam_angles_for(h)
-        self.first = h
+            raise
 
     def header(self, i):
-        self._seek(i)
-        return read_frame_header(self._f.read(HEADER_SIZE))
+        with self._lock:
+            self._seek(i)
+            raw = self._f.read(HEADER_SIZE)
+        if len(raw) < HEADER_SIZE:
+            raise ArisError(f"frame {i} header is truncated")
+        return read_frame_header(raw)
 
     def frame(self, i):
         """Frame i as an opensonar.frame.Frame."""
-        self._seek(i)
-        raw = self._f.read(self.frame_size)
+        with self._lock:
+            self._seek(i)
+            raw = self._f.read(self.frame_size)
         if len(raw) < self.frame_size:
             raise ArisError(f"frame {i} is truncated")
         h = read_frame_header(raw)
