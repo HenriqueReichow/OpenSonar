@@ -12,6 +12,7 @@ import csv
 import json
 import os
 import queue
+import signal
 import threading
 import time
 from datetime import datetime, timezone
@@ -48,7 +49,8 @@ def ping_message(serial, head, ping, seq, image=None, images=None, extra=None):
         "dtype": "<u2", "image": None, "images": [],
     }
     meta.update(extra or {})
-    parts = [np.ascontiguousarray(s, "<u2").tobytes() for s in list(ping.signals) + list(ping.signals_q)]
+    parts = [memoryview(np.ascontiguousarray(s, "<u2")).cast("B")
+             for s in list(ping.signals) + list(ping.signals_q)]
     if image is not None:
         images = [("xy",) + tuple(image)] + list(images or [])
     for kind, img, geo in images or ():
@@ -59,7 +61,7 @@ def ping_message(serial, head, ping, seq, image=None, images=None, extra=None):
         else:                                  # rtheta: range of the first/last row, bearing of the first/last column
             im.update({k: float(geo[k]) for k in ("range_first", "range_last", "angle_first", "angle_last")})
         meta["images"].append(im)
-        parts.append(np.ascontiguousarray(img, "<u2").tobytes())
+        parts.append(memoryview(np.ascontiguousarray(img, "<u2")).cast("B"))
     return [topic(serial, head).encode(), json.dumps(meta).encode()] + parts
 
 
@@ -116,55 +118,22 @@ def _lite(kind, geo):
             "angle_first": float(a[0]), "angle_last": float(a[-1])}
 
 
-def _render_worker(configs, jobs, results):
-    """Child process: renders XY images, so the service's threads never compete with it for the GIL."""
-    from .frame import render
-    for job in iter(jobs.get, None):
-        h, ping, smooth, kinds = job
-        try:
-            out = []
-            for kind in kinds:
-                img, geo = render(configs[h], ping, kind, smooth, crop=True)
-                out.append((kind, img, _lite(kind, geo)))
-            results.put((out, None, None))
-        except Exception as e:  # noqa: BLE001 — sent back to the service
-            results.put((None, None, f"{type(e).__name__}: {e}"))
-
-
 class Renderer:
-    """XY rendering in a child process (spawned once per connection)."""
+    """In-process GIL-releasing NumPy renderer (eliminates multi-MB IPC pickling & semaphore leaks)."""
 
     def __init__(self, configs):
-        import multiprocessing as mp
-        ctx = mp.get_context("spawn")
-        self.jobs, self.results = ctx.Queue(), ctx.Queue()
-        self.process = ctx.Process(target=_render_worker, args=(list(configs), self.jobs, self.results),
-                                   daemon=True)
-        self.process.start()
+        self.configs = list(configs)
 
     def render(self, head, ping, smooth=True, kinds=("xy",), timeout=60.0):
-        import queue as _queue
-        if not self.process.is_alive():
-            raise OpenSonarError("the image process stopped")
-        self.jobs.put((head, ping, smooth, list(kinds)))
-        end = time.time() + timeout
-        while True:
-            try:
-                img, geo, error = self.results.get(timeout=0.5)
-                break
-            except _queue.Empty:
-                if not self.process.is_alive() or time.time() > end:
-                    raise OpenSonarError("the image process stopped") from None
-        if error:
-            raise OpenSonarError(error)
-        return img                                   # [(kind, image, geometry)]
+        from .frame import render
+        out = []
+        for kind in kinds:
+            img, geo = render(self.configs[head], ping, kind, smooth, crop=True)
+            out.append((kind, img, _lite(kind, geo)))
+        return out
 
     def close(self):
-        if self.process.is_alive():
-            self.jobs.put(None)
-            self.process.join(5)
-            if self.process.is_alive():
-                self.process.kill()
+        pass
 
 
 def _image_record_worker(configs, base, formats, smooth, jobs, results):
@@ -173,14 +142,19 @@ def _image_record_worker(configs, base, formats, smooth, jobs, results):
     from .media import ImageSink
     sink = ImageSink(base, formats)
     error = None
-    for h, ping in iter(jobs.get, None):
+    try:
+        for h, ping in iter(jobs.get, None):
+            try:
+                img, geo = render(configs[h], ping, "xy", smooth, crop=True)
+                sink.write(h, ping, img, geo)
+            except Exception as e:  # noqa: BLE001 — reported when the recording stops
+                error = f"{type(e).__name__}: {e}"
+    finally:
         try:
-            img, geo = render(configs[h], ping, "xy", smooth, crop=True)
-            sink.write(h, ping, img, geo)
-        except Exception as e:  # noqa: BLE001 — reported when the recording stops
-            error = f"{type(e).__name__}: {e}"
-    sink.close()
-    results.put((sum(sink.count.values()), error))
+            sink.close()
+        except Exception as e:  # noqa: BLE001
+            error = error or f"{type(e).__name__}: {e}"
+        results.put((sum(sink.count.values()), error))
 
 
 class ImageRecorder:
@@ -203,14 +177,26 @@ class ImageRecorder:
     def close(self, timeout=600.0):
         """Waits until every queued ping is written. Returns (images written, error or None)."""
         import queue as _queue
-        self.jobs.put(None)
+        result = (None, "the image recording did not finish")
         try:
-            result = self.results.get(timeout=timeout)
-        except _queue.Empty:
-            result = (None, "the image recording did not finish")
-        self.process.join(5)
-        if self.process.is_alive():
-            self.process.kill()
+            if self.process.is_alive():
+                self.jobs.put(None)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    result = self.results.get(timeout=0.5)
+                    break
+                except _queue.Empty:
+                    if not self.process.is_alive() or time.monotonic() >= deadline:
+                        break
+        finally:
+            self.process.join(5)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join(5)
+            for q in (self.jobs, self.results):
+                q.cancel_join_thread()
+                q.close()
         return result
 
 
@@ -221,15 +207,24 @@ class Server:
         self.ctx = context or zmq.Context.instance()
         self.rep = self.ctx.socket(zmq.REP)
         self.pub = self.ctx.socket(zmq.PUB)
-        self.pub.setsockopt(zmq.SNDHWM, 1000)     # a slow subscriber loses pings, the recording does not
-        self.rep_port = self._bind(self.rep, bind, rep_port)
-        self.pub_port = self._bind(self.pub, bind, pub_port)
+        self.rep.setsockopt(zmq.LINGER, 0)
+        self.pub.setsockopt(zmq.LINGER, 0)
+        self.pub.setsockopt(zmq.SNDHWM, 16)       # keep RAM bounded (~100 MB max); drop stale pings if slow
+        try:
+            self.rep_port = self._bind(self.rep, bind, rep_port)
+            self.pub_port = self._bind(self.pub, bind, pub_port)
+        except Exception:
+            self.rep.close(0)
+            self.pub.close(0)
+            raise
         self.sonar = None
         self.serial = None
-        self.renderer = None                      # child process for the XY images (started on demand)
+        self.renderer = None                      # in-process renderer (started on demand)
         self._acq = self._pubt = None             # acquisition and publishing threads
         self._running = threading.Event()
-        self._lock = threading.Lock()             # protects writer, counters and error
+        self._stop_ev = threading.Event()
+        self._lock = threading.Lock()             # protects metadata, counters and error
+        self._rec_lock = threading.Lock()         # serializes recording writes outside _lock
         self.writer, self.record_path, self.recorded = None, None, 0
         self.image_recorder, self.formats = None, []
         self.published, self.error, self.heads_on, self.image_kinds = 0, None, [], []
@@ -273,15 +268,35 @@ class Server:
                         p = head.ping()
                     if self.speed and not self.sonar.live:                     # file at recorded pace
                         if previous is not None:
-                            time.sleep(max(0.0, min(p.timestamp - previous, 5.0)) / self.speed)
+                            delay = max(0.0, min(p.timestamp - previous, 5.0)) / self.speed
+                            if self._stop_ev.wait(delay):
+                                break
                         previous = p.timestamp
-                    with self._lock:
-                        if self.record_path is not None:
-                            if self.writer is not None:
-                                self.writer.add(p, h)
-                            if self.image_recorder is not None:
-                                self.image_recorder.add(h, p)
-                            self.recorded += 1
+                    with self._rec_lock:
+                        with self._lock:
+                            w, rec, active_rec = self.writer, self.image_recorder, self.record_path is not None
+                        if active_rec:
+                            try:
+                                if w is not None:
+                                    w.add(p, h)
+                                if rec is not None:
+                                    rec.add(h, p)
+                                with self._lock:
+                                    self.recorded += 1
+                            except Exception as e:  # noqa: BLE001 — isolate disk errors from live stream
+                                with self._lock:
+                                    self.error = f"recording: {type(e).__name__}: {e}"
+                                    self.writer, self.image_recorder, self.record_path = None, None, None
+                                if w is not None:
+                                    try:
+                                        w.close()
+                                    except Exception:
+                                        pass
+                                if rec is not None:
+                                    try:
+                                        rec.close(timeout=5.0)
+                                    except Exception:
+                                        pass
                     out.put((h, p))
         except Exception as e:  # noqa: BLE001 — reported through `status`
             with self._lock:
@@ -337,8 +352,10 @@ class Server:
             except Exception as e:  # noqa: BLE001 — reported through `status`; the ping still goes out
                 with self._lock:
                     self.error = f"image: {type(e).__name__}: {e}"
-        msg = ping_message(self.serial, h, p, self._seq, images=images, extra=self._extra(h, p))
+        extra = self._extra(h, p)
         with self._pub_lock:
+            seq = self._seq
+            msg = ping_message(self.serial, h, p, seq, images=images, extra=extra)
             self.pub.send_multipart(msg, copy=False)
             self._seq += 1
         with self._lock:
@@ -348,23 +365,30 @@ class Server:
         """Publishes every queued ping in order. It takes the whole queue at once and renders the XY image
         only for the newest ping of each head in it: if rendering falls behind, the older pings go out
         without an image, and the screen still gets the latest one."""
-        done = False
-        while not done:
-            batch = [pending.get()]
-            while True:
-                try:
-                    batch.append(pending.get_nowait())
-                except queue.Empty:
-                    break
-            if batch[-1] is None:
-                batch.pop()
-                done = True
-            newest = {h: k for k, (h, _) in enumerate(batch)}
-            for k, (h, p) in enumerate(batch):
-                self._send(h, p, self.with_image and newest[h] == k)
+        try:
+            done = False
+            while not done:
+                batch = [pending.get()]
+                while True:
+                    try:
+                        batch.append(pending.get_nowait())
+                    except queue.Empty:
+                        break
+                if batch[-1] is None:
+                    batch.pop()
+                    done = True
+                newest = {h: k for k, (h, _) in enumerate(batch)}
+                for k, (h, p) in enumerate(batch):
+                    self._send(h, p, self.with_image and newest[h] == k)
+        except Exception as e:  # noqa: BLE001
+            with self._lock:
+                self.error = f"publish: {type(e).__name__}: {e}"
+            self._running.clear()
+            self._stop_ev.set()
 
     def _stop_acquisition(self):
         self._running.clear()
+        self._stop_ev.set()
         for t in (self._acq, self._pubt):
             if t is not None:
                 t.join(timeout=15)
@@ -416,12 +440,17 @@ class Server:
 
     def cmd_disconnect(self):
         self._stop_acquisition()
-        self.cmd_stop_record()
-        if self.sonar is not None:
-            self.sonar.close()
-        if self.renderer is not None:
-            self.renderer.close()
-        self.sonar, self.serial, self.renderer = None, None, None
+        try:
+            self.cmd_stop_record()
+        finally:
+            try:
+                if self.sonar is not None:
+                    self.sonar.close()
+            finally:
+                if self.renderer is not None:
+                    self.renderer.close()
+                self.sonar, self.serial, self.renderer = None, None, None
+                self.heads_on, self.config_ids, self.error, self.speed = [], {}, None, None
         return {}
 
     def _need_sonar(self):
@@ -453,11 +482,16 @@ class Server:
     def cmd_start(self, heads=(0,), image=False, smooth=True, speed=None):
         s = self._need_sonar()
         heads = [int(h) for h in ([heads] if isinstance(heads, int) else heads)]
+        if not heads:
+            raise OpenSonarError("at least one head is required")
         for h in heads:
             s.head(h)                                          # validates the index
+        if speed is not None and float(speed) <= 0:
+            raise OpenSonarError(f"speed must be > 0 (got {speed})")
         self._stop_acquisition()
         self.heads_on, self.image_kinds, self.error = heads, self._kinds(image), None
         self.smooth, self.speed = bool(smooth), (float(speed) if speed else None)
+        self._stop_ev.clear()
         self._running.set()
         q = queue.Queue()
         self._acq = threading.Thread(target=self._acquire, args=(heads, q), daemon=True)
@@ -469,7 +503,8 @@ class Server:
     def cmd_image(self, enabled=True, smooth=True, kinds=None):
         """Turns the published images (kinds: xy and/or rtheta; default xy) and their 3x3 smoothing on/off,
         also while running."""
-        self.image_kinds, self.smooth = (self._kinds(kinds or True) if enabled else []), bool(smooth)
+        self.image_kinds = self._kinds(True if kinds is None else kinds) if enabled else []
+        self.smooth = bool(smooth)
         return {}
 
     def cmd_stop(self):
@@ -557,27 +592,41 @@ class Server:
             raise OpenSonarError(f"formats must be some of son, {', '.join(IMAGE_FORMATS)} (got {formats})")
         path = str(path)
         base = os.path.splitext(path)[0] if os.path.splitext(path)[1].lower() in (".son", ".aris") else path
-        with self._lock:
-            if self.record_path is not None:
-                raise OpenSonarError(f"already recording to {self.record_path}")
-            self.writer, raw_path = raw_writer(base, s) if "son" in formats else (None, None)
+        with self._rec_lock:
+            with self._lock:
+                if self.record_path is not None:
+                    raise OpenSonarError(f"already recording to {self.record_path}")
+            writer, raw_path = raw_writer(base, s) if "son" in formats else (None, None)
             images = [f for f in formats if f in IMAGE_FORMATS]
-            self.image_recorder = ImageRecorder([h.config for h in s.heads], base, images, self.smooth) \
-                if images else None
-            self.record_path, self.recorded, self.formats = raw_path or base, 0, formats
-            self.record_started, self.marks = time.time(), 0
-            self.events_path = base + ".events.csv"
+            try:
+                image_recorder = ImageRecorder([h.config for h in s.heads], base, images, self.smooth) \
+                    if images else None
+            except Exception:
+                if writer is not None:
+                    writer.close()
+                raise
+            with self._lock:
+                self.writer, self.image_recorder = writer, image_recorder
+                self.record_path, self.recorded, self.formats = raw_path or base, 0, formats
+                self.record_started, self.marks = time.monotonic(), 0
+                self.events_path = base + ".events.csv"
         return {"path": self.record_path, "formats": formats}
 
     def cmd_stop_record(self):
-        with self._lock:
-            w, rec, path, n, marks = self.writer, self.image_recorder, self.record_path, self.recorded, self.marks
-            events = self.events_path if marks else None
-            formats = self.formats
-            self.writer, self.image_recorder, self.record_path = None, None, None
-        if w is not None:
-            w.close()
-        images, error = rec.close() if rec is not None else (0, None)
+        with self._rec_lock:
+            with self._lock:
+                w, rec, path, n, marks = self.writer, self.image_recorder, self.record_path, self.recorded, self.marks
+                events = self.events_path if marks else None
+                formats = self.formats
+                self.writer, self.image_recorder, self.record_path = None, None, None
+            w_err = None
+            if w is not None:
+                try:
+                    w.close()
+                except Exception as e:  # noqa: BLE001
+                    w_err = f"{type(e).__name__}: {e}"
+            images, error = rec.close() if rec is not None else (0, None)
+            error = error or w_err
         if error:
             with self._lock:
                 self.error = f"image recording: {error}"
@@ -586,29 +635,33 @@ class Server:
                 "formats": formats, "images": images, "error": error}
 
     def cmd_status(self):
-        rec = None
-        with self._lock:
-            if self.record_path is not None:
-                rec = {"path": self.record_path, "pings": self.recorded, "marks": self.marks,
-                       "formats": self.formats, "elapsed": time.time() - self.record_started,
-                       "bytes": os.path.getsize(self.record_path) if os.path.isfile(self.record_path) else 0}
         link = self.sonar.link_status() if hasattr(self.sonar, "link_status") else None
         playback = None
         if self.sonar is not None and not self.sonar.live:
             h = self.sonar.head((self.heads_on or [0])[0])
             playback = {"position": h._next, "n_pings": h.n_pings}
         with self._lock:
-            return {"record": rec, "playback": playback,"version": VERSION, "connected": self.sonar is not None,
-                    "source": None if self.sonar is None else str(self.sonar.source), "serial": self.serial,
-                    "running": self._running.is_set() or bool(self._pubt and self._pubt.is_alive()), "heads": self.heads_on, "image": self.with_image, "images": self.image_kinds,
-                    "smooth": self.smooth, "speed": self.speed,
-                    "clock_offset": None if self.sonar is None else float(getattr(self.sonar, "clock_offset", 0.0)),
-                    "published": self.published, "recording": self.record_path,
-                    "recorded": self.recorded, "error": self.error,
-                    "rep_port": self.rep_port, "pub_port": self.pub_port,
-                    # live sonars that stream frames (.aris family): frames received since connecting,
-                    # seconds since the last one, reconnections, and the last connection warning
-                    "link": link, "warning": None if link is None else link["warning"]}
+            rec_path = self.record_path
+            rec_snap = (self.recorded, self.marks, list(self.formats), self.record_started) if rec_path else None
+            out = {"record": None, "playback": playback, "version": VERSION, "connected": self.sonar is not None,
+                   "source": None if self.sonar is None else str(self.sonar.source), "serial": self.serial,
+                   "running": self._running.is_set() or bool(self._pubt and self._pubt.is_alive()),
+                   "heads": self.heads_on, "image": self.with_image, "images": self.image_kinds,
+                   "smooth": self.smooth, "speed": self.speed,
+                   "clock_offset": None if self.sonar is None else float(getattr(self.sonar, "clock_offset", 0.0)),
+                   "published": self.published, "recording": rec_path,
+                   "recorded": self.recorded, "error": self.error,
+                   "rep_port": self.rep_port, "pub_port": self.pub_port,
+                   "link": link, "warning": None if link is None else link["warning"]}
+        if rec_path is not None and rec_snap is not None:
+            recorded, marks, formats, started = rec_snap
+            try:
+                size = os.path.getsize(rec_path) if os.path.isfile(rec_path) else 0
+            except OSError:
+                size = 0
+            out["record"] = {"path": rec_path, "pings": recorded, "marks": marks,
+                             "formats": formats, "elapsed": time.monotonic() - started, "bytes": size}
+        return out
 
     def cmd_quit(self):
         self._quit.set()
@@ -618,6 +671,8 @@ class Server:
         """Runs one command. Request {"cmd": name, ...args}; reply {"ok": true, ...} or {"ok": false, "error"}."""
         try:
             req = json.loads(request)
+            if not isinstance(req, dict):
+                raise OpenSonarError("request must be a JSON object")
             name = req.pop("cmd")
             fn = getattr(self, f"cmd_{name}", None)
             if fn is None:
@@ -628,9 +683,13 @@ class Server:
 
     # --- loop ---
     def serve(self, until=None):
-        """Answers commands until `quit`, Ctrl+C or the `until` event."""
+        """Answers commands until `quit`, Ctrl+C, SIGTERM or the `until` event."""
         poller = self.zmq.Poller()
         poller.register(self.rep, self.zmq.POLLIN)
+        prev_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda *_: self._quit.set())
         try:
             while not self._quit.is_set() and not (until is not None and until.is_set()):
                 if poller.poll(100):
@@ -639,12 +698,16 @@ class Server:
         except KeyboardInterrupt:
             pass
         finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
             self.close()
 
     def close(self):
-        self.cmd_disconnect()
-        self.rep.close(0)
-        self.pub.close(0)
+        try:
+            self.cmd_disconnect()
+        finally:
+            self.rep.close(0)
+            self.pub.close(0)
 
 
 def run(source=None, bind="127.0.0.1", rep_port=REP_PORT, pub_port=PUB_PORT, heads=None, image=False,
@@ -652,13 +715,17 @@ def run(source=None, bind="127.0.0.1", rep_port=REP_PORT, pub_port=PUB_PORT, hea
     """`opensonar server`: optionally connects, records and starts right away, then serves commands."""
     srv = Server(bind, rep_port, pub_port)
     out(f"opensonar server: commands tcp://{bind}:{srv.rep_port}, pings tcp://{bind}:{srv.pub_port}")
-    if source is not None:
-        info = srv.cmd_connect(source)
-        out(f"connected: {info['model']} serial {info['serial']}, {len(info['heads'])} head(s)")
-        if record:
-            srv.cmd_record(record)
-            out(f"recording to {record}")
-        srv.cmd_start(heads or [0], image)
-        out(f"pinging head(s) {heads or [0]}")
+    try:
+        if source is not None:
+            info = srv.cmd_connect(source)
+            out(f"connected: {info['model']} serial {info['serial']}, {len(info['heads'])} head(s)")
+            if record:
+                srv.cmd_record(record)
+                out(f"recording to {record}")
+            srv.cmd_start(heads or [0], image)
+            out(f"pinging head(s) {heads or [0]}")
+    except Exception:
+        srv.close()
+        raise
     srv.serve()
     out("server stopped")
