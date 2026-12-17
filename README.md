@@ -50,13 +50,13 @@ It is organised in layers, and each one can be used on its own:
 
 ```
  ┌───────────────┐  ┌───────────────┐  ┌────────────────────────┐
- │  opensonar gui  │  │  opensonar ctl  │  │ your program / ROS 2 / │   clients
+ │  opensonar gui│  │  opensonar ctl│  │ your program / ROS 2 / │   clients
  │ (PySide6 GUI) │  │ (commands)    │  │ C++ / Unity (ZeroMQ)   │
  └───────┬───────┘  └───────┬───────┘  └───────────┬────────────┘
          └──────── commands (REQ/REP) + pings (PUB/SUB) ┘
                             │
                  ┌──────────┴──────────┐
-                 │   opensonar server    │   owns the sonar, records, publishes every ping (UTC)
+                 │   opensonar server  │   owns the sonar, records, publishes every ping (UTC)
                  └──────────┬──────────┘
                  ┌──────────┴──────────┐
                  │  Python SDK         │   drivers, readers (.son/.aris/.ddf/.oculus/.glf), .son/.aris writers,
