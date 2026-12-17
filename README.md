@@ -150,7 +150,7 @@ through the tether, and the topside computer makes and shows the images:
 ```sh
 opensonar server --bind 0.0.0.0                  # on the vehicle (or its boot unit)
 opensonar gui --host <vehicle IP>                # on the topside: images made here (~17/s from a Pi 4)
-opensonar gui --host <vehicle IP> --server-images  # images made on the vehicle (a Pi 4 makes ~1.6/s)
+opensonar gui --host <vehicle IP> --server-images  # images made on the vehicle (slower on a Pi)
 ```
 
 ### macOS

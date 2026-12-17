@@ -3,7 +3,8 @@
 ## Done
 - **`.son` reader** (`son.py`): revisions 7, 10, 13 and 14 (`SON_FORMAT.md`).
 - **Images** (`image.py`, `IMAGING.md`): R-Theta and XY, for heads with and without per-transducer
-  orientation; geometric map cached per configuration and range (0.04–0.08 s per ping).
+  orientation; geometric map and per-head tables cached per configuration and range (~0.02 s per
+  ping on a desktop PC; the delta codec is vectorised).
 - **Network protocol** (`PROTOCOL.md`) and **native driver** (`net.py`): discovery, connection,
   range/gain/TVG, pings (plain, I/Q, compressed), clock correction.
 - **Emulator** (`tools/sonar_emulator.py`): the driver renders images identical to the source `.son`.
@@ -46,7 +47,11 @@
 - **Review 2026-12-14**: every recording of every format opens (first and last ping, XY and R-Theta);
   export to every output format; GUI playback of every format; ROS 2 node with every file format, the
   P900 and .aris emulators and a real two-head recording; packages in clean Ubuntu 22.04 and 24.04.
-- **Tests**: 144 + 1 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Performance and hardening review (PR #1, 2026-12-17)**: live P900-130 fw 6262 (no window in the ping),
+  vectorised delta codec, cached image tables (XY output unchanged, checked on every format), ping queues
+  bounded to 16, GUI no longer waits on the service, web page input checks, malformed `.glf`/`.ddf`,
+  ROS 2 stamps (`tests/test_hardening.py`).
+- **Tests**: 156 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two
