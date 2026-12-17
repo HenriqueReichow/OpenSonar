@@ -7,6 +7,7 @@ versions are read when the file size matches one of the known header layouts, an
 import calendar
 import os
 import struct
+import threading
 
 import numpy as np
 
@@ -70,40 +71,50 @@ class DdfFile:
 
     def __init__(self, path, sound_speed=NOMINAL_SOUND_SPEED):
         self.path, self.sound_speed = path, float(sound_speed)
+        self._lock = threading.Lock()
         self._f = open(path, "rb")
-        head = self._f.read(1024)
-        if len(head) < 64 or head[:3] != b"DDF":
+        try:
+            head = self._f.read(1024)
+            if len(head) < 64 or head[:3] != b"DDF":
+                raise DdfError(f"{path}: not a .ddf file")
+            self.version = head[3]
+            h = _read(FILE_FIELDS, head)
+            self.n_beams, self.n_samples = h["n_beams"], h["samples"]
+            self.serial, self.high_res, self.sample_rate = h["serial"], h["high_res"], h["sample_rate"]
+            self.reverse = h["reverse"]
+            if self.n_beams <= 0 or self.n_samples <= 0 or self.sample_rate <= 0:
+                raise DdfError(f"{path}: invalid header dimensions ({self.n_beams}, {self.n_samples}, {self.sample_rate})")
+            data = self.n_beams * self.n_samples
+            size = os.path.getsize(path)
+            for file_header, frame_header in LAYOUTS.get(self.version, []):
+                if size >= file_header and (size - file_header) % (frame_header + data) == 0:
+                    break
+            else:
+                raise DdfError(f"{path}: version {self.version} with a size that matches no known layout")
+            self.file_header, self.frame_header = file_header, frame_header
+            self.checked = self.version in CHECKED_VERSIONS
+            self.frame_size = frame_header + data
+            self.n_frames = (size - file_header) // self.frame_size
+            self.model = f"{'high' if self.high_res else 'low'} frequency, {self.n_beams} beams"
+            self.beam_angles = beam_angles(self.n_beams)
+            self.first = self.header(0) if self.n_frames else None
+        except Exception:
             self._f.close()
-            raise DdfError(f"{path}: not a .ddf file")
-        self.version = head[3]
-        h = _read(FILE_FIELDS, head)
-        self.n_beams, self.n_samples = h["n_beams"], h["samples"]
-        self.serial, self.high_res, self.sample_rate = h["serial"], h["high_res"], h["sample_rate"]
-        self.reverse = h["reverse"]
-        data = self.n_beams * self.n_samples
-        size = os.path.getsize(path)
-        for file_header, frame_header in LAYOUTS.get(self.version, []):
-            if (size - file_header) % (frame_header + data) == 0:
-                break
-        else:
-            self._f.close()
-            raise DdfError(f"{path}: version {self.version} with a size that matches no known layout")
-        self.file_header, self.frame_header = file_header, frame_header
-        self.checked = self.version in CHECKED_VERSIONS
-        self.frame_size = frame_header + data
-        self.n_frames = (size - file_header) // self.frame_size
-        self.model = f"{'high' if self.high_res else 'low'} frequency, {self.n_beams} beams"
-        self.beam_angles = beam_angles(self.n_beams)
-        self.first = self.header(0) if self.n_frames else None
+            raise
 
     def header(self, i):
-        self._seek(i)
-        return _read(FRAME_FIELDS, self._f.read(self.frame_header))
+        with self._lock:
+            self._seek(i)
+            raw = self._f.read(self.frame_header)
+        if len(raw) < self.frame_header:
+            raise DdfError(f"frame {i} header is truncated")
+        return _read(FRAME_FIELDS, raw)
 
     def frame(self, i):
         """Frame i as an opensonar.frame.Frame."""
-        self._seek(i)
-        raw = self._f.read(self.frame_size)
+        with self._lock:
+            self._seek(i)
+            raw = self._f.read(self.frame_size)
         if len(raw) < self.frame_size:
             raise DdfError(f"frame {i} is truncated")
         h = _read(FRAME_FIELDS, raw)
