@@ -8,6 +8,7 @@
             print(msg.meta["utc"], msg.ping.number, msg.image is not None)
 """
 import json
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,12 +35,19 @@ class Client:
 
     def call(self, cmd, **args):
         """Sends one command and returns the reply (dict). Raises ServerError if the service reports an error."""
-        self.sock.send(json.dumps({"cmd": cmd, **args}).encode())
-        if not self.sock.poll(int(self.timeout * 1000)):
-            self.sock.close(0)                     # a REQ socket without a reply cannot be reused
+        try:
+            self.sock.send(json.dumps({"cmd": cmd, **args}).encode())
+            if not self.sock.poll(max(0, int(self.timeout * 1000))):
+                self.sock.close(0)                 # a REQ socket without a reply cannot be reused
+                self._open()
+                raise ServerError(f"no reply from {self.address} in {self.timeout:g} s")
+            reply = json.loads(self.sock.recv())
+        except ServerError:
+            raise
+        except BaseException:
+            self.sock.close(0)                     # recover from EFSM on KeyboardInterrupt / ZMQError
             self._open()
-            raise ServerError(f"no reply from {self.address} in {self.timeout:g} s")
-        reply = json.loads(self.sock.recv())
+            raise
         if not reply.pop("ok", False):
             raise ServerError(reply.get("error", "unknown error"))
         return reply
@@ -68,7 +76,8 @@ class Client:
 
     def start(self, heads=(0,), image=False, smooth=True, speed=None):
         """image: False, True (= XY) or a list of "xy"/"rtheta"."""
-        return self.call("start", heads=list(heads), image=image, smooth=smooth, speed=speed)
+        heads = [heads] if isinstance(heads, int) else list(heads)
+        return self.call("start", heads=heads, image=image, smooth=smooth, speed=speed)
 
     def image(self, enabled=True, smooth=True, kinds=None):
         return self.call("image", enabled=enabled, smooth=smooth, kinds=kinds)
@@ -80,7 +89,8 @@ class Client:
         return self.call("stop")
 
     def record(self, path, formats=("son",)):
-        return self.call("record", path=str(path), formats=list(formats))
+        formats = [formats] if isinstance(formats, str) else list(formats)
+        return self.call("record", path=str(path), formats=formats)
 
     def stop_record(self):
         return self.call("stop_record")
@@ -121,19 +131,29 @@ class PingMessage:
 
 def decode(parts):
     """Multipart ping message → PingMessage."""
-    meta = json.loads(parts[1])
-    arrays = [np.frombuffer(p, meta.get("dtype", "<u2")).astype(np.uint16) for p in parts[2:]]
+    if len(parts) < 2:
+        raise ServerError(f"ping message with only {len(parts)} part(s)")
+    try:
+        meta = json.loads(bytes(parts[1]))
+    except (ValueError, TypeError) as e:
+        raise ServerError(f"invalid ping metadata: {e}") from None
+    dtype = meta.get("dtype", "<u2")
+    arrays = [np.frombuffer(p, dtype).astype(np.uint16, copy=False) for p in parts[2:]]
     n_i, n_q = len(meta["signals"]), len(meta["signals_q"])
-    if len(arrays) < n_i + n_q:
-        raise ServerError(f"ping message with {len(arrays)} data part(s), expected {n_i + n_q}")
-    ping = Ping(meta["number"], meta["timestamp"], meta["tz_offset"], meta["range_start"], meta["range_stop"],
-                arrays[:n_i], arrays[n_i:n_i + n_q])
-    images = {}
     described = meta.get("images")
     if described is None:                                   # older services: at most the XY image
         described = [meta["image"]] if meta.get("image") else []
+    need = n_i + n_q + len(described)
+    if len(arrays) < need:
+        raise ServerError(f"ping message with {len(arrays)} data part(s), expected {need}")
+    ping = Ping(meta["number"], meta["timestamp"], meta["tz_offset"], meta["range_start"], meta["range_stop"],
+                arrays[:n_i], arrays[n_i:n_i + n_q])
+    images = {}
     for k, im in enumerate(described):
-        images[im["kind"]] = (arrays[n_i + n_q + k].reshape(im["rows"], im["cols"]), im)
+        try:
+            images[im["kind"]] = (arrays[n_i + n_q + k].reshape(im["rows"], im["cols"]), im)
+        except (KeyError, ValueError) as e:
+            raise ServerError(f"invalid image part {k}: {e}") from None
     image = images["xy"][0] if "xy" in images else None
     return PingMessage(bytes(parts[0]).decode(), meta, ping, image, images)
 
@@ -141,25 +161,39 @@ def decode(parts):
 class Subscriber:
     """Receives the pings of the service. serial/head select the topic (None = all)."""
 
-    def __init__(self, address=f"tcp://127.0.0.1:{PUB_PORT}", serial=None, head=None, context=None):
+    def __init__(self, address=f"tcp://127.0.0.1:{PUB_PORT}", serial=None, head=None, context=None, hwm=16):
         import zmq
         self.zmq = zmq
         self.ctx = context or zmq.Context.instance()
         self.sock = self.ctx.socket(zmq.SUB)
         self.sock.setsockopt(zmq.LINGER, 0)
-        prefix = "ping/" if serial is None else f"ping/{serial}/"
+        self.sock.setsockopt(zmq.RCVHWM, int(hwm))
+        if serial is None:
+            prefix = "ping/"
+        elif head is None:
+            prefix = f"ping/{serial}/"
+        else:
+            prefix = f"ping/{serial}/{head}"
         self.sock.setsockopt(zmq.SUBSCRIBE, prefix.encode())
         self._head = None if head is None else str(head)      # the topic prefix cannot tell 1 from 10
         self.sock.connect(address)
 
+    def recv_raw(self, timeout=None):
+        """Next raw multipart ping frame matching head filter, or None after `timeout` seconds."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if deadline is not None:
+                rem = max(0, int((deadline - time.monotonic()) * 1000))
+                if not self.sock.poll(rem):
+                    return None
+            parts = self.sock.recv_multipart(copy=False)
+            if self._head is None or bytes(parts[0]).decode().rsplit("/", 1)[-1] == self._head:
+                return parts
+
     def recv(self, timeout=None):
         """Next ping (PingMessage), or None after `timeout` seconds."""
-        while True:
-            if timeout is not None and not self.sock.poll(int(timeout * 1000)):
-                return None
-            parts = self.sock.recv_multipart()
-            if self._head is None or bytes(parts[0]).decode().rsplit("/", 1)[-1] == self._head:
-                return decode(parts)
+        parts = self.recv_raw(timeout=timeout)
+        return None if parts is None else decode(parts)
 
     def __iter__(self):
         while True:
@@ -178,18 +212,28 @@ class Subscriber:
 class EventSubscriber:
     """Receives the event marks of the service (topic `event/<serial>`): dicts with utc, timestamp, text…"""
 
-    def __init__(self, address=f"tcp://127.0.0.1:{PUB_PORT}", serial=None, context=None):
+    def __init__(self, address=f"tcp://127.0.0.1:{PUB_PORT}", serial=None, context=None, hwm=64):
         import zmq
         self.ctx = context or zmq.Context.instance()
         self.sock = self.ctx.socket(zmq.SUB)
         self.sock.setsockopt(zmq.LINGER, 0)
+        self.sock.setsockopt(zmq.RCVHWM, int(hwm))
+        self._serial = None if serial is None else str(serial)
         self.sock.setsockopt(zmq.SUBSCRIBE, ("event/" if serial is None else f"event/{serial}").encode())
         self.sock.connect(address)
 
     def recv(self, timeout=None):
-        if timeout is not None and not self.sock.poll(int(timeout * 1000)):
-            return None
-        return json.loads(self.sock.recv_multipart()[1])
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if deadline is not None:
+                rem = max(0, int((deadline - time.monotonic()) * 1000))
+                if not self.sock.poll(rem):
+                    return None
+            parts = self.sock.recv_multipart()
+            if len(parts) < 2:
+                continue
+            if self._serial is None or parts[0].decode() == f"event/{self._serial}":
+                return json.loads(parts[1])
 
     def close(self):
         self.sock.close(0)

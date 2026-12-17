@@ -112,6 +112,7 @@ class Service:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
             self.process.kill()
+            self.process.wait(5)
         self.process = None
 
 
@@ -152,6 +153,7 @@ def build(service=None, settings=None):
             self.grid_on = True
             self.last = None                     # (u16 image, image meta, ping message) on screen
             self._grid_key = None
+            self._rect_key = None
             self._fov = None
             # ruler: two clicks; a third click starts again
             self.ruler_on = False
@@ -182,9 +184,13 @@ def build(service=None, settings=None):
             if self.last is None:
                 return
             img, im, _ = self.last
-            self.image.setImage(mapper.map(img)[::-1], autoLevels=False)       # row 0 = farthest → top
-            x0, x1, y0, y1 = display.fan_extent(im)
-            self.image.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
+            # flip before LUT indexing so mapper.map returns a C-contiguous flipped RGBA array
+            self.image.setImage(mapper.map(img[::-1]), autoLevels=False)       # row 0 = farthest → top
+            ext = display.fan_extent(im)
+            if ext != self._rect_key:
+                self._rect_key = ext
+                x0, x1, y0, y1 = ext
+                self.image.setRect(QtCore.QRectF(x0, y0, x1 - x0, y1 - y0))
 
         @staticmethod
         def _fan_angle(img, im):
@@ -202,7 +208,8 @@ def build(service=None, settings=None):
             if not self.grid_on or radius <= 0:
                 return
             pen = pg.mkPen(GRID + (110,), width=1, style=QtCore.Qt.DashLine)
-            step = next(p for p in (0.25, 0.5, 1, 2, 5, 10, 20, 25, 50) if radius / p <= 8)
+            step = next((p for p in (0.25, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500) if radius / p <= 8),
+                        max(radius / 5.0, 0.25))
             lim = self._fov or math.radians(65)
             a = np.linspace(-lim, lim, 121)
             for r in np.arange(step, radius + 1e-9, step):
@@ -677,16 +684,23 @@ def build(service=None, settings=None):
             st.sync()
 
         # --- helpers ---
-        def _call(self, fn, *a, quiet=False, **kw):
+        def _call(self, fn, *a, quiet=False, timeout=None, **kw):
+            old_timeout = self.c.timeout
+            if timeout is not None:
+                self.c.timeout = timeout
             try:
-                QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+                if not quiet:
+                    QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
                 return fn(*a, **kw)
             except ServerError as e:
                 if not quiet:
                     QtWidgets.QMessageBox.warning(self, "opensonar", str(e))
                 return None
             finally:
-                QtWidgets.QApplication.restoreOverrideCursor()
+                if timeout is not None:
+                    self.c.timeout = old_timeout
+                if not quiet:
+                    QtWidgets.QApplication.restoreOverrideCursor()
 
         def _set_connected(self, on):
             for w in (self.btn_start, self.btn_stop, self.btn_disconnect, self.ctl_head, self.act_record,
@@ -778,9 +792,14 @@ def build(service=None, settings=None):
                 self._set_connected(False)
                 return False
             self.info = info
+            self.mappers.clear()
+            self._configs.clear()
+            self._last_msg = None
+            self.local_images = self.service.local_images
             saved = self.settings.value(f"heads/{info['serial']}", "0")
             ticked = {int(x) for x in str(saved).split(",") if x.strip().isdigit()} or {0}
             self.heads.blockSignals(True)
+            self.ctl_head.blockSignals(True)
             self.heads.clear()
             self.ctl_head.clear()
             for h in info["heads"]:
@@ -793,6 +812,7 @@ def build(service=None, settings=None):
                 self.heads.addItem(it)
                 self.ctl_head.addItem(text, h["index"])
             self.heads.blockSignals(False)
+            self.ctl_head.blockSignals(False)
             self._set_connected(True)
             kind = "live" if info["live"] else "file"
             self.status_conn.setText(f"Connected ({kind}): {info['model']}  serial {info['serial']}  —  "
@@ -808,6 +828,10 @@ def build(service=None, settings=None):
                 self.stop_recording()
             self._call(self.c.disconnect)
             self.act_record.setChecked(False)
+            self.mappers.clear()
+            self._configs.clear()
+            self._last_msg = None
+            self.local_images = self.service.local_images
             self._set_connected(False)
             self.status_link.setText("")
             self._rebuild_views()
@@ -918,6 +942,7 @@ def build(service=None, settings=None):
                 self._close_sub()
                 return
             self._rate = []
+            self._last_seq = None
             self.btn_play.setChecked(True)
             self.btn_play.setText("⏸")
             self.status["running"] = True
@@ -965,23 +990,30 @@ def build(service=None, settings=None):
 
         # --- receiving ---
         def poll(self):
-            """Drains the subscription and draws the latest ping of each head."""
+            """Drains the subscription (decoding only the newest ping per head) and draws it."""
             if self.sub is None:
                 return
-            latest = {}
+            import json
+            from .client import decode
+            latest_raw = {}
+            last_meta = None
+            now = time.monotonic()
             for _ in range(200):
-                m = self.sub.recv(timeout=0)
-                if m is None:
+                parts = self.sub.recv_raw(timeout=0)
+                if parts is None:
                     break
+                meta = json.loads(bytes(parts[1]))
                 self.received += 1
-                seq = m.meta["seq"]
+                seq = meta["seq"]
                 if self._last_seq is not None and seq > self._last_seq + 1:
                     self.lost += seq - self._last_seq - 1
                 self._last_seq = seq
-                self._rate.append(time.time())
-                latest[m.meta["head"]] = m
-                self._last_msg = m
+                self._rate.append(now)
+                latest_raw[meta["head"]] = parts
+                last_meta = meta
+            latest = {h: decode(parts) for h, parts in latest_raw.items()}
             for h, m in latest.items():
+                self._last_msg = m
                 v = self.views.get(h)
                 if v is not None and m.image is None and self.local_images:
                     self._make_image(h, m)
@@ -990,14 +1022,17 @@ def build(service=None, settings=None):
             m = latest.get(self.ctl_head.currentData())
             if m is not None and self.info and self.info["live"]:
                 self._show_sonar_range(m.ping.range_start, m.ping.range_stop)
-            now = time.time()
+            had_rate = bool(self._rate)
             self._rate = [t for t in self._rate if now - t < 2.0]
-            if latest or (self._rate and now - self._rate[-1] > 2):
+            if latest or (had_rate and not self._rate):
                 self.status_rate.setText(f"{len(self._rate) / 2.0:.1f} pings/s")
                 self.status_lost.setText(f"lost {self.lost}")
-                self.status_lost.setStyleSheet(f"color: {theme.CORAL}" if self.lost else "")
-            if self._last_msg is not None:
-                self.status_utc.setText("UTC " + self._last_msg.meta["utc"][11:23])
+                lost_on = bool(self.lost)
+                if getattr(self, "_lost_colored", None) != lost_on:
+                    self._lost_colored = lost_on
+                    self.status_lost.setStyleSheet(f"color: {theme.CORAL}" if lost_on else "")
+            if last_meta is not None:
+                self.status_utc.setText("UTC " + last_meta["utc"][11:23])
 
         def _make_image(self, h, m):
             """XY image of a raw ping made here (remote service); a head without a configuration (frames)
@@ -1032,7 +1067,7 @@ def build(service=None, settings=None):
             if self.info is None:
                 self.status_rec.setText("")
                 return
-            st = self._call(self.c.status, quiet=True)
+            st = self._call(self.c.status, quiet=True, timeout=1.5)
             if st is None:
                 return
             self.status = st
@@ -1044,7 +1079,7 @@ def build(service=None, settings=None):
                              (f" · {human_bytes(rec['bytes'])}" if rec["bytes"] else ""))
             if video is not None:
                 if not rec:
-                    parts.append(hms(time.time() - self.video_started))
+                    parts.append(hms(time.monotonic() - self.video_started))
                 parts.append(f"video {video.frames} frames")
             self.status_rec.setText("● REC " + " · ".join(parts) if parts else "")
             off = st.get("clock_offset")
@@ -1145,10 +1180,18 @@ def build(service=None, settings=None):
                 return False
             self.video = None
             if "mp4" in formats:
-                self.video = VideoWriter(base + ".mp4", fps=10)
-                self.video_started = time.time()
-                self.video_timer = QtCore.QTimer(self)
-                self.video_timer.timeout.connect(self._video_frame)
+                try:
+                    self.video = VideoWriter(base + ".mp4", fps=10)
+                except Exception as e:  # noqa: BLE001
+                    if service_formats:
+                        self._call(self.c.stop_record, quiet=True)
+                    QtWidgets.QMessageBox.warning(self, "opensonar", f"Video recording failed: {e}")
+                    self.act_record.setChecked(False)
+                    return False
+                self.video_started = time.monotonic()
+                if getattr(self, "video_timer", None) is None:
+                    self.video_timer = QtCore.QTimer(self)
+                    self.video_timer.timeout.connect(self._video_frame)
                 self.video_timer.start(100)
             self.recording = (base, list(formats))
             self.act_record.setChecked(True)
@@ -1157,7 +1200,10 @@ def build(service=None, settings=None):
 
         def _video_frame(self):
             if self.video is not None:
-                self.video.add(qimage_rgb(self.panels.grab().toImage()))
+                try:
+                    self.video.add(qimage_rgb(self.panels.grab().toImage()))
+                except Exception:  # noqa: BLE001
+                    self.video_timer.stop()
 
         def stop_recording(self):
             r = {}
@@ -1255,14 +1301,18 @@ def build(service=None, settings=None):
             auto = self.auto.isChecked()
             for w in self._manual_widgets:
                 w.setEnabled(not auto)
-            colors = self.maps[self.cmap.currentText()]()
+            cmap_name = self.cmap.currentText()
+            if getattr(self, "_cached_cmap_name", None) != cmap_name:
+                self._cached_cmap_name = cmap_name
+                self._cached_cmap_colors = self.maps[cmap_name]()
+            colors = self._cached_cmap_colors
             if self._restored:
-                self.settings.setValue("colormap", self.cmap.currentText())
+                self.settings.setValue("colormap", cmap_name)
             for m in self.mappers.values():
                 m.set_colors(colors)
                 m.set_auto(auto)
                 if auto:
-                    m.gamma, m._lut = display.DEFAULTS["gamma"], None
+                    m.gamma, m._lut, m._lut_u32 = display.DEFAULTS["gamma"], None, None
                 else:
                     m.set_manual(self.sensitivity.value(), self.intensity.value(), self.gamma.value())
             for h, v in self.views.items():
@@ -1277,7 +1327,7 @@ def build(service=None, settings=None):
                 v.grid_on = bool(on)
                 v._grid_key = None
                 if v.last is not None:
-                    v.show_ping(v.last[2], self.mappers[v.head])
+                    v.draw_grid(v.last[2].ping.range_stop)
 
         def choose_cmap_folder(self):
             d = QtWidgets.QFileDialog.getExistingDirectory(self, "Folder with .cmap files")
@@ -1292,6 +1342,7 @@ def build(service=None, settings=None):
             self.cmap.addItems(list(self.maps))
             self.cmap.setCurrentText(current)
             self.cmap.blockSignals(False)
+            self._cached_cmap_name = None
             self._display_changed()
 
         # --- closing ---

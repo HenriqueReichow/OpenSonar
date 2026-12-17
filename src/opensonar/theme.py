@@ -102,6 +102,7 @@ QToolButton:hover {{ border-top-color: {ACCENT}; }}
 QToolButton:pressed, QToolButton:checked {{
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0c1b24, stop:1 #17303e);
     border-top-color: #050c11; border-bottom-color: {ACCENT}; color: {ACCENT}; }}
+QToolButton:disabled, QCheckBox:disabled, QLabel:disabled {{ color: {DISABLED}; }}
 QToolButton#record:checked {{ background: #4a1f27; border-color: {CORAL}; color: {CORAL}; }}
 QToolBar::separator {{ background: {BORDER}; width: 1px; margin: 4px 6px; }}
 
