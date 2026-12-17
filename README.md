@@ -49,10 +49,10 @@ which the GUI, the service, the recording and ROS 2 share. It was developed as a
 It is organised in layers, and each one can be used on its own:
 
 ```
- ┌───────────────┐  ┌───────────────┐  ┌────────────────────────┐
- │  opensonar gui│  │  opensonar ctl│  │ your program / ROS 2 / │   clients
- │ (PySide6 GUI) │  │ (commands)    │  │ C++ / Unity (ZeroMQ)   │
- └───────┬───────┘  └───────┬───────┘  └───────────┬────────────┘
+ ┌───────────────┐  ┌───────────────┐       ┌────────────────────────┐
+ │ opensonar gui │  │ opensonar ctl │       │ your program / ROS 2 / │   clients
+ │ (PySide6 GUI) │  │ (commands)    │       │ C++ / Unity (ZeroMQ)   │
+ └───────┬───────┘  └───────┬───────┘       └───────────┬────────────┘
          └──────── commands (REQ/REP) + pings (PUB/SUB) ┘
                             │
                  ┌──────────┴──────────┐
