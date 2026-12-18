@@ -60,7 +60,11 @@
 - **Reconnection (2026-12-18)**: a live P900/M900 that drops reconnects by itself (settings applied again,
   recording into the same file); `.aris` salinity (fresh/brackish/salt) settable; `.aris` refuses the
   P900/M900-only network settings with a clear error (`tests/test_reconnect.py`).
-- **Tests**: 178 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Live `.oculus` (2026-12-18)**: driver with discovery, range/gain/frequency/ping rate/sound speed/
+  salinity, reconnection, raw recording to `.oculus`, emulator; service, GUI, web page and
+  `opensonar record --oculus` (`OCULUS_LIVE.md`). Only against the emulator so far. `.ddf` and `.glf`
+  stay file-only: no public protocol for their live sonars.
+- **Tests**: 185 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two

@@ -421,13 +421,13 @@ class Server:
     def cmd_discover(self, timeout=2.5, probe=True, hints=None, tcp_fallback=True):
         """Discovery; with `probe`, connects briefly in parallel to add Model, Serial and Heads."""
         from concurrent.futures import ThreadPoolExecutor
-        from . import aris_net
+        from . import aris_net, oculus_net
         from .net import PORT as BV_PORT, NetSonar, discover
         from .formats.aris import SYSTEM_TYPES
         beacons = []
         hint_list = list(hints or ())
         cur_sonar = self.sonar if (self.sonar is not None and self.sonar.live and
-                                   getattr(self.sonar, "sonar_type", None) != "aris") else None
+                                   getattr(self.sonar, "sonar_type", None) not in ("aris", "oculus")) else None
         cur_host = cur_port = None
         if cur_sonar is not None:
             src = str(cur_sonar.source)
@@ -443,8 +443,17 @@ class Server:
                 beacons.extend(aris_net.discover(float(timeout)))
             except OSError:                                    # beacon port in use
                 pass
+        statuses = []
+
+        def listen_oculus():                                   # and so do the .oculus ones
+            try:
+                statuses.extend(oculus_net.discover(float(timeout)))
+            except OSError:
+                pass
         listener = threading.Thread(target=listen, daemon=True)
         listener.start()
+        listener_oculus = threading.Thread(target=listen_oculus, daemon=True)
+        listener_oculus.start()
         found = discover(float(timeout), hints=hint_list, tcp_fallback=bool(tcp_fallback))
         matched_current = False
 
@@ -491,6 +500,10 @@ class Server:
             found.append({"Host": b["host"], "Port": aris_net.COMMAND_PORT, "Family": "aris",
                           "Model": SYSTEM_TYPES.get(b["system_type"], "?"), "Serial": str(b["serial"]),
                           "SystemType": b["system_type"], "Busy": b["busy"]})
+        listener_oculus.join()
+        for b in statuses:
+            found.append({"Host": b["host"], "Port": oculus_net.DATA_PORT, "Family": "oculus",
+                          "Model": b["model"], "Serial": str(b["serial"]), "Busy": b["busy"]})
         return {"sonars": found}
 
     def cmd_connect(self, source=None, **options):
@@ -588,6 +601,16 @@ class Server:
         h = self._need_sonar().head(int(head))
         h.adjust_ping_interval(int(round(float(value))))
         return {"ping_interval": h.ping_interval}
+
+    def cmd_frequency(self, head=0, value=None):
+        """'low' or 'high' frequency (.oculus family)."""
+        self._need_sonar().head(int(head)).adjust_frequency(str(value))
+        return {}
+
+    def cmd_ping_rate(self, head=0, value=None):
+        """lowest, low, normal, high, highest or standby (.oculus family)."""
+        self._need_sonar().head(int(head)).adjust_ping_rate(str(value))
+        return {}
 
     def cmd_sonar_status(self):
         """Queries hardware temperature & trigger status via StatusRequest (0x0010)."""

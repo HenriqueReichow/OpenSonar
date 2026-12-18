@@ -132,7 +132,8 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
 
 
 def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split=None, duration=None,
-            n_pings=None, aris=False, system_type=None, out=print, sound_speed=None, ping_interval=None):
+            n_pings=None, aris=False, system_type=None, out=print, sound_speed=None, ping_interval=None,
+           oculus=False):
     """Headless recording: connects, pings `heads` in turn and writes every ping to `out_base`.son (or .aris),
     starting a new numbered file every `split` minutes. Stops on Ctrl+C, SIGTERM, `duration` s or `n_pings`.
     Returns the list of files written."""
@@ -149,11 +150,15 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
     if os.path.isdir(out_base) or out_base.endswith(os.sep):               # a folder: name by the UTC start time
         out_base = os.path.join(out_base, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
-    base = os.path.splitext(out_base)[0] if os.path.splitext(out_base)[1].lower() in (".son", ".aris") else out_base
+    base = os.path.splitext(out_base)[0] if os.path.splitext(out_base)[1].lower() in (".son", ".aris", ".oculus") \
+        else out_base
     if os.path.dirname(base):
         os.makedirs(os.path.dirname(base), exist_ok=True)
     options = {"system_type": system_type} if system_type is not None else {}
-    s = open_sonar(source, family="aris", **options) if aris else open_sonar(source)
+    if aris:
+        s = open_sonar(source, family="aris", **options)
+    else:
+        s = open_sonar(source, family="oculus") if oculus else open_sonar(source)
     files, writer, k = [], None, 0
     try:
         _banner(s, out)
@@ -219,6 +224,7 @@ CTL_USAGE = """commands:
   status | sonar_status | sonar_network | heads | discover [TIMEOUT] | connect [IP|FILE.son] | disconnect
   range HEAD [START] STOP | gain HEAD G | tvg HEAD T
   sound_speed HEAD MPS|saltwater|freshwater | ping_interval HEAD MS
+  frequency HEAD low|high | ping_rate HEAD lowest|low|normal|high|highest|standby   (.oculus)
   trigger disable | trigger input [DELAY_MS] | trigger output [start_tx|end_tx|end_acq]
   range_profile [HEAD] [THRESHOLD] [START_RANGE] [max|first]
   start [HEAD ...] [image] | stop | record FILE.son | stop_record | mark [TEXT ...]
@@ -289,6 +295,8 @@ def ctl(address, words, out=print):
         args = {"head": int(a[0]), "value": float(val) if val.replace(".", "", 1).isdigit() else val}
     elif cmd == "ping_interval" and len(a) == 2:
         args = {"head": int(a[0]), "value": int(a[1])}
+    elif cmd in ("frequency", "ping_rate") and len(a) == 2:
+        args = {"head": int(a[0]), "value": a[1]}
     elif cmd == "trigger" and 1 <= len(a) <= 2:
         mode = a[0].lower()
         if mode in ("disable", "off", "none") and len(a) == 1:
@@ -335,7 +343,7 @@ def ctl(address, words, out=print):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="opensonar", description="Open software for imaging sonars: reads .son, .aris, .ddf, .oculus and .glf "
-                                 "recordings; drives P900/M900 and .aris sonars live.")
+                                 "recordings; drives P900/M900, .aris and .oculus sonars live.")
     sub = ap.add_subparsers(dest="command", required=True)
     ex = sub.add_parser("export", help="export images from a .son, .aris, .ddf, .oculus or .glf file")
     ex.add_argument("file", help=".son, .aris, .ddf, .oculus or .glf file")
@@ -361,7 +369,7 @@ def main(argv=None):
     lv.add_argument("--no-window", action="store_true", help="no window (terminal/NPZ only)")
     rc = sub.add_parser("record", help="record without a window or service (embedded use)")
     rc.add_argument("source", help="sonar IP (or ip:port), or a recording to copy")
-    rc.add_argument("out", help="output file name (.son or .aris is added), or a folder to name the file by the UTC start time")
+    rc.add_argument("out", help="output file name (.son, .aris or .oculus is added), or a folder to name the file by the UTC start time")
     rc.add_argument("--head", type=int, action="append", help="head to ping (repeatable; default: 0)")
     rc.add_argument("--range", type=float, nargs="+", metavar="M", help="stop range, or start and stop, in metres")
     rc.add_argument("--gain", type=float, help="gain")
@@ -373,6 +381,7 @@ def main(argv=None):
     rc.add_argument("--pings", type=int, help="stop after N pings")
     rc.add_argument("--aris", action="store_true", help="the sonar is of the .aris family")
     rc.add_argument("--system-type", type=int, help=".aris family: system type, when no beacon is heard")
+    rc.add_argument("--oculus", action="store_true", help="the sonar is of the .oculus family (records .oculus)")
     ds = sub.add_parser("discover", help="look for sonars on the network (multicast, broadcast, ARP OUI, TCP fallback)")
     ds.add_argument("--timeout", type=float, default=2.5, help="seconds to wait (default: 2.5)")
     ds.add_argument("--hint", action="append", metavar="IP", help="extra sonar IP (or ip:port) to probe directly")
@@ -440,7 +449,7 @@ def main(argv=None):
                 ap.error("--range takes 1 or 2 values")
             record(args.source, args.out, args.head or [0], args.range, args.gain, args.tvg, args.split,
                    args.duration, args.pings, args.aris, args.system_type,
-                   sound_speed=args.sound_speed, ping_interval=args.ping_interval)
+                   sound_speed=args.sound_speed, ping_interval=args.ping_interval, oculus=args.oculus)
         elif args.command == "ip":
             ds_val = None if args.dhcp_server is None else (args.dhcp_server == "on")
             sonar_ip(args.source, ip=args.new_ip, mask=args.mask, gateway=args.gateway,

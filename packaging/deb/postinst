@@ -25,11 +25,13 @@ if [ "$1" = "configure" ]; then
     else
         echo "opensonar: NetworkManager is not running; the GUI button 'Configure sonar network' creates the profile later"
     fi
-    # .aris family: beacons (UDP 56124) and frames (UDP 56125, the port the service asks for)
+    # .aris family: beacons (UDP 56124) and frames (UDP 56125, the port the service asks for);
+    # .oculus family: status broadcasts (UDP 52102)
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "^Status: active"; then
         ufw allow 56124/udp comment "opensonar beacons" >/dev/null 2>&1 || true
         ufw allow 56125/udp comment "opensonar frames" >/dev/null 2>&1 || true
-        echo "opensonar: ufw allows UDP 56124 and 56125"
+        ufw allow 52102/udp comment "opensonar status" >/dev/null 2>&1 || true
+        echo "opensonar: ufw allows UDP 56124, 56125 and 52102"
     fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true

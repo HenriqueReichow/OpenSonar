@@ -25,8 +25,8 @@
 
 ---
 
-**Open software for imaging sonars on Linux and macOS (P900/M900 live and `.son`; `.aris` live and recorded;
-`.ddf` recorded): a graphical interface to operate the sonar and record its data, a service that shares
+**Open software for imaging sonars on Linux and macOS (P900/M900 live and `.son`; `.aris` and `.oculus` live and
+recorded; `.ddf` recorded): a graphical interface to operate the sonar and record its data, a service that shares
 the pings with other programs (ROV, ROS 2, C++, Unity, a digital twin), and a Python SDK for recordings
 and images. No Windows and no closed library.**
 
@@ -77,7 +77,7 @@ It is organised in layers, and each one can be used on its own:
 | **ROS 2** | `ros2/`: a Humble node publishing the fan, the raw pings or the beam frames, head info, diagnostics, and optionally the ping in a simulator's imaging-sonar message ([`ros2/README.md`](ros2/README.md)) |
 | **Embed** | on a Raspberry Pi or any small computer without a screen: install without the interface, record from boot (`opensonar record`, split files), web page with live MJPEG video, raw pings over the network (ZeroMQ, or ROS 2 in a container), BlueOS extension, topside `opensonar gui --host` ([`docs/EMBEDDED.md`](docs/EMBEDDED.md)) |
 | **Install** | `.deb` for Ubuntu 22.04/24.04 and an AppImage, with Python bundled: menu entry, `opensonar` command, optional systemd service ([`docs/INSTALL.md`](docs/INSTALL.md)) |
-| **Test without hardware** | emulated sonars that speak each protocol and replay a `.son` or a `.aris` |
+| **Test without hardware** | emulated sonars that speak each protocol and replay a `.son`, a `.aris` or a `.oculus` |
 
 **Quick start:** install the package, open **opensonar** from the menu, press **Configure sonar network**,
 **Discover sonars**, **Connect to selected** and **Start**. Details below.
@@ -94,7 +94,7 @@ above 0.999.
 | **P900 / M900** (raw signal) | ✅ native driver | `.son` read and write | reference images (> 0.999) and a real M900/2250-130 |
 | **`.aris`** (lens, beamformed) | ✅ driver ([`docs/ARIS_LIVE.md`](docs/ARIS_LIVE.md)) | `.aris` read and write ([`docs/ARIS_FORMAT.md`](docs/ARIS_FORMAT.md)) | the published sample recording; live only against the emulator so far |
 | **`.ddf`** (lens, beamformed) | — | `.ddf` read ([`docs/DDF_FORMAT.md`](docs/DDF_FORMAT.md)) | public recordings, version 3, 96 beams |
-| **`.oculus`** (beamformed) | — | `.oculus` read ([`docs/OCULUS_FORMAT.md`](docs/OCULUS_FORMAT.md)) | real recordings, 256 beams |
+| **`.oculus`** (beamformed) | ✅ driver ([`docs/OCULUS_LIVE.md`](docs/OCULUS_LIVE.md)) | `.oculus` read, and written from a live sonar ([`docs/OCULUS_FORMAT.md`](docs/OCULUS_FORMAT.md)) | real recordings, 256 beams; live only against the emulator so far |
 | **`.glf`** (beamformed) | — | `.glf` read ([`docs/GLF_FORMAT.md`](docs/GLF_FORMAT.md)) | real recordings, 256 and 512 beams |
 
 Independent project, not affiliated with any manufacturer. It reads file formats and protocols that are
@@ -191,7 +191,7 @@ This installs the `opensonar` command. Pick only what you need:
 With the .deb or the AppImage, press **Configure sonar network** in the window (or run
 `opensonar network`), and that is all: the profile has 192.168.1.10/24 (P900/M900) and 169.254.10.10/16
 (`.aris` family, link-local) on the same card, so one cable serves both. With ufw active, the .deb also
-allows UDP 56124 and 56125 (`.aris` beacons and frames). Without the packages, by hand: a P900/M900 has a fixed IP. The factory default is **192.168.1.45**, so the PC's wired card must be in the
+allows UDP 56124 and 56125 (`.aris` beacons and frames) and 52102 (`.oculus` status). Without the packages, by hand: a P900/M900 has a fixed IP. The factory default is **192.168.1.45**, so the PC's wired card must be in the
 same subnet, for example 192.168.1.10/24:
 ```sh
 nmcli device disconnect enp4s0                 # your wired card: see `ip -br link`
@@ -212,7 +212,7 @@ was already running, the window uses it and leaves it running).
 ### 3. Connect
 - **Discover sonars**: lists the sonars on the network with model, serial, IP and whether each one is
   free or busy (taken by another program). Select one and press **Connect to selected** (or double-click it).
-- Or type the IP (`192.168.1.45`, or `ip:port`), choose the type (**P900 / M900** or **.aris sonar**)
+- Or type the IP (`192.168.1.45`, or `ip:port`), choose the type (**P900 / M900**, **.aris sonar** or **.oculus sonar**)
   and press **Connect**. The last IP and type are remembered.
 - Or **Open recording…** to play a `.son`, `.aris`, `.ddf`, `.oculus` or `.glf` back, at the pace it was recorded.
 - With a `.aris` sonar, the status bar warns when no frame arrives within ~5 s of connecting (the sonar
@@ -312,7 +312,8 @@ opensonar server 192.168.1.45 --head 0 --record session.son &   # records every 
 python examples/subscriber.py --head 0                        # any number of subscribers
 opensonar ctl range 0 1 20                                      # commands from anywhere
 ```
-For a `.aris` sonar, connect with `opensonar ctl connect` and the `family` option, or from the GUI.
+For a `.aris` or `.oculus` sonar, connect with `opensonar ctl connect` and the `family` option, or from the GUI
+(`opensonar record IP FILE --oculus` records a `.oculus` sonar without the service).
 Protocol (JSON commands + multipart pings, for any language): [`docs/SERVER.md`](docs/SERVER.md).
 
 ---
@@ -404,7 +405,8 @@ records and the signal compressed with zlib ([`docs/SON_FORMAT.md`](docs/SON_FOR
 **Network.** TCP on port 1149, with binary messages carrying XML and attachments. Discovery is by
 multicast (224.192.45.34), and the signal comes in a 5/7-bit delta codec
 ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)). `.aris` sonars: availability beacons on UDP 56124,
-protobuf commands on TCP 56888 and frames in parts over UDP ([`docs/ARIS_LIVE.md`](docs/ARIS_LIVE.md)).
+protobuf commands on TCP 56888 and frames in parts over UDP ([`docs/ARIS_LIVE.md`](docs/ARIS_LIVE.md)). `.oculus`
+sonars: status broadcasts on UDP 52102, settings and pings both ways on TCP 52100 ([`docs/OCULUS_LIVE.md`](docs/OCULUS_LIVE.md)).
 
 Each statement in the documents carries a confidence level (A/B/C) and its
 evidence.

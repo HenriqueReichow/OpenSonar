@@ -9,6 +9,7 @@ case "$1" in
         if command -v ufw >/dev/null 2>&1; then          # the rules postinst added (no-op if absent)
             ufw delete allow 56124/udp >/dev/null 2>&1 || true
             ufw delete allow 56125/udp >/dev/null 2>&1 || true
+            ufw delete allow 52102/udp >/dev/null 2>&1 || true
         fi
         rm -rf /opt/opensonar
         if [ -d /run/systemd/system ]; then

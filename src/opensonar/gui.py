@@ -539,6 +539,7 @@ def build(service=None, settings=None):
             self.family = W.QComboBox()
             self.family.addItem("P900 / M900", "")
             self.family.addItem(".aris sonar", "aris")
+            self.family.addItem(".oculus sonar", "oculus")
             self.family.setCurrentIndex(max(0, self.family.findData(self.settings.value("last_family", ""))))
             self.btn_connect_ip = W.QPushButton("Connect")
             self.btn_connect_ip.clicked.connect(lambda: self.connect_ip())
