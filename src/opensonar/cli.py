@@ -294,8 +294,10 @@ def main(argv=None):
     rc.add_argument("--pings", type=int, help="stop after N pings")
     rc.add_argument("--aris", action="store_true", help="the sonar is of the .aris family")
     rc.add_argument("--system-type", type=int, help=".aris family: system type, when no beacon is heard")
-    ds = sub.add_parser("discover", help="look for sonars on the network (multicast 224.192.45.34)")
-    ds.add_argument("--timeout", type=float, default=2.0, help="seconds to wait (default: 2)")
+    ds = sub.add_parser("discover", help="look for sonars on the network (multicast, broadcast, ARP OUI, TCP fallback)")
+    ds.add_argument("--timeout", type=float, default=2.5, help="seconds to wait (default: 2.5)")
+    ds.add_argument("--hint", action="append", metavar="IP", help="extra sonar IP (or ip:port) to probe directly")
+    ds.add_argument("--no-tcp-fallback", action="store_true", help="skip TCP port-1149 fallback probing")
     sv = sub.add_parser("server", help="service: owns the sonar, records, publishes pings over ZeroMQ (docs/SERVER.md)")
     sv.add_argument("source", nargs="?", help="connect right away to this IP (ip:port) or .son; default: wait for `connect`")
     sv.add_argument("--bind", default="127.0.0.1", help="interface to listen on (default: 127.0.0.1; 0.0.0.0 = all)")
@@ -350,10 +352,11 @@ def main(argv=None):
                    args.duration, args.pings, args.aris, args.system_type)
         elif args.command == "discover":
             from .net import discover
-            found = discover(args.timeout)
+            found = discover(args.timeout, hints=args.hint or (), tcp_fallback=not args.no_tcp_fallback)
             for a in found:
+                via = f"  [{a['Via']}]" if a.get("Via") else ""
                 print(f"{a.get('Host')}:{a.get('Port')}  UUID={a.get('UUID', '')}  "
-                      f"multicast={a.get('MulticastIP', '')}:{a.get('MulticastPort', '')}")
+                      f"multicast={a.get('MulticastIP', '')}:{a.get('MulticastPort', '')}{via}")
             if not found:
                 print("no sonar answered")
                 return 1

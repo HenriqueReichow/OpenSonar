@@ -53,8 +53,11 @@ class Client:
         return reply
 
     # one method per command
-    def discover(self, timeout=2.0, probe=True):
-        return self.call("discover", timeout=timeout, probe=probe)["sonars"]
+    def discover(self, timeout=2.5, probe=True, hints=None, tcp_fallback=True):
+        args = {"timeout": timeout, "probe": probe, "tcp_fallback": tcp_fallback}
+        if hints:
+            args["hints"] = list(hints)
+        return self.call("discover", **args)["sonars"]
 
     def connect(self, source=None, **options):
         return self.call("connect", source=source, **options)

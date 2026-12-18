@@ -395,12 +395,25 @@ class Server:
         self._acq = self._pubt = None
 
     # --- commands ---
-    def cmd_discover(self, timeout=2.0, probe=True):
-        """Discovery; with `probe`, connects briefly to each sonar to add Model, Serial and Heads."""
+    def cmd_discover(self, timeout=2.5, probe=True, hints=None, tcp_fallback=True):
+        """Discovery; with `probe`, connects briefly in parallel to add Model, Serial and Heads."""
+        from concurrent.futures import ThreadPoolExecutor
         from . import aris_net
+        from .net import PORT as BV_PORT, NetSonar, discover
         from .formats.aris import SYSTEM_TYPES
-        from .net import NetSonar, discover
         beacons = []
+        hint_list = list(hints or ())
+        cur_sonar = self.sonar if (self.sonar is not None and self.sonar.live and
+                                   getattr(self.sonar, "sonar_type", None) != "aris") else None
+        cur_host = cur_port = None
+        if cur_sonar is not None:
+            src = str(cur_sonar.source)
+            hint_list.append(src)
+            if src.count(":") == 1:
+                cur_host, p_str = src.rsplit(":", 1)
+                cur_port = int(p_str) if p_str.isdigit() else BV_PORT
+            else:
+                cur_host, cur_port = src, BV_PORT
 
         def listen():                                          # sonars of the .aris family announce themselves
             try:
@@ -409,20 +422,47 @@ class Server:
                 pass
         listener = threading.Thread(target=listen, daemon=True)
         listener.start()
-        found = discover(float(timeout))
-        for a in found if probe else ():
-            host = f"{a['Host']}:{a.get('Port', 1149)}"
-            current = self.sonar is not None and self.sonar.live and str(self.sonar.source) in (host, a["Host"])
+        found = discover(float(timeout), hints=hint_list, tcp_fallback=bool(tcp_fallback))
+        matched_current = False
+
+        def is_current(a):
+            if cur_sonar is None:
+                return False
+            ahost = a.get("Host", "")
+            aport = int(a.get("Port", BV_PORT))
+            return ahost == cur_host and aport == cur_port
+
+        to_probe = []
+        for a in found:
+            if is_current(a):
+                matched_current = True
+                a.update(Model=cur_sonar.model, Serial=self.serial,
+                         Heads=[h.model for h in cur_sonar.heads], Connected=True)
+            elif probe:
+                to_probe.append(a)
+
+        if cur_sonar is not None and not matched_current:
+            found.insert(0, {"Host": cur_host, "Port": str(cur_port), "UUID": "", "Via": "connected",
+                             "Model": cur_sonar.model, "Serial": self.serial,
+                             "Heads": [h.model for h in cur_sonar.heads], "Connected": True})
+
+        def probe_one(a):
+            host = f"{a['Host']}:{a.get('Port', BV_PORT)}"
             try:
-                if current:                                    # already connected: do not open a second link
-                    s = self.sonar
-                    a.update(Model=s.model, Serial=self.serial, Heads=[h.model for h in s.heads])
-                else:
-                    with NetSonar(host, timeout=3.0, sync_clock=False) as s:
-                        a.update(Model=s.name or (s.heads[0].model if s.heads else ""),
-                                 Serial=str(s.serial or ""), Heads=[h.model for h in s.heads])
+                with NetSonar(host, timeout=2.5, sync_clock=False) as s:
+                    a.update(Model=s.name or (s.heads[0].model if s.heads else ""),
+                             Serial=str(s.serial or ""), Heads=[h.model for h in s.heads])
             except (OpenSonarError, OSError) as e:
                 a["ProbeError"] = str(e)
+                if a.get("Via") == "udp":
+                    a["Busy"] = True
+
+        if to_probe:
+            with ThreadPoolExecutor(max_workers=min(len(to_probe), 8)) as pool:
+                list(pool.map(probe_one, to_probe))
+            # Drop TCP-only fallback hits that failed handshake (not actually a BlueView sonar)
+            found = [a for a in found if not (a.get("Via") == "tcp" and a.get("ProbeError"))]
+
         listener.join()
         for b in beacons:
             found.append({"Host": b["host"], "Port": aris_net.COMMAND_PORT, "Family": "aris",

@@ -8,7 +8,9 @@ produces, so `opensonar.image` renders them unchanged.
         s.adjust_range(0, 1.0, 20.0)
         img, geo = image.xy(s.heads[0], s.ping(0))
 """
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import ipaddress
 import select
 import socket
 import struct
@@ -263,16 +265,19 @@ def ping_from_xml(el, attachments, head, clock_offset=0.0):
 
 # ---------------------------------------------------------------- discovery (§8)
 
-def _getifaddrs_ipv4():
-    """Enumerates all AF_INET addresses (including secondary IPs) via libc getifaddrs on Linux/macOS."""
+BLUEVIEW_OUI = "00:0c:c6:"
+
+
+def _getifaddrs_ipv4_ifaces():
+    """Enumerates all AF_INET (ip, netmask) pairs (including secondary IPs) via libc getifaddrs."""
     if sys.platform not in ("linux", "darwin"):
-        return set()
+        return []
     libc_name = "libc.so.6" if sys.platform == "linux" else "libc.dylib"
     libc = ctypes.CDLL(libc_name, use_errno=True)
 
     class _Sockaddr(ctypes.Structure):
-        _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_char * 14)] \
-            if sys.platform == "darwin" else [("sa_family", ctypes.c_uint16), ("sa_data", ctypes.c_char * 14)]
+        _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_ubyte * 14)] \
+            if sys.platform == "darwin" else [("sa_family", ctypes.c_uint16), ("sa_data", ctypes.c_ubyte * 14)]
 
     class _Ifaddrs(ctypes.Structure):
         pass
@@ -282,24 +287,43 @@ def _getifaddrs_ipv4():
         ("ifa_name", ctypes.c_char_p),
         ("ifa_flags", ctypes.c_uint),
         ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+        ("ifa_netmask", ctypes.POINTER(_Sockaddr)),
     ]
     libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
     libc.freeifaddrs.argtypes = [ctypes.POINTER(_Ifaddrs)]
     head = ctypes.POINTER(_Ifaddrs)()
     if libc.getifaddrs(ctypes.byref(head)) != 0:
-        return set()
-    ips = set()
+        return []
+    out = {}
     try:
         cur = head
         while cur:
             ifa = cur.contents
             if ifa.ifa_addr and ifa.ifa_addr.contents.sa_family == socket.AF_INET:
-                raw = ifa.ifa_addr.contents.sa_data[2:6]
-                ips.add(socket.inet_ntoa(raw))
+                ip = socket.inet_ntoa(bytes(ifa.ifa_addr.contents.sa_data[2:6]))
+                mask = "255.255.255.0"
+                if ifa.ifa_netmask and ifa.ifa_netmask.contents.sa_family == socket.AF_INET:
+                    mask = socket.inet_ntoa(bytes(ifa.ifa_netmask.contents.sa_data[2:6]))
+                out[ip] = mask
             cur = ifa.ifa_next
     finally:
         libc.freeifaddrs(head)
-    return ips
+    return sorted(out.items())
+
+
+def _getifaddrs_ipv4():
+    """Enumerates all AF_INET addresses (including secondary IPs) via libc getifaddrs on Linux/macOS."""
+    return {ip for ip, _ in _getifaddrs_ipv4_ifaces()}
+
+
+def _local_ifaces():
+    """Returns [(ip, netmask), ...] for every local IPv4 address."""
+    ifaces = dict(_getifaddrs_ipv4_ifaces()) if sys.platform in ("linux", "darwin") else {}
+    if not ifaces:
+        for ip in _local_ips():
+            ifaces[ip] = "255.0.0.0" if ip.startswith("127.") else "255.255.255.0"
+    ifaces.setdefault("127.0.0.1", "255.0.0.0")
+    return sorted(ifaces.items())
 
 
 def _local_ips():
@@ -328,27 +352,192 @@ def _local_ips():
     return sorted(ips)
 
 
-def discover(timeout=2.0, port=PORT):
-    """Sends a DiscoveryRequest on every interface → list of dicts (Host, Port, UUID…), one per UUID."""
-    found, socks = {}, []
+def _arp_blueview_ips(arp_path="/proc/net/arp"):
+    """Reads Linux /proc/net/arp for complete entries matching Teledyne BlueView OUI 00:0c:c6."""
+    ips = []
     try:
-        for ip in _local_ips():
+        with open(arp_path, encoding="utf-8", errors="ignore") as f:
+            next(f, None)   # header
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                ip, _hw_type, flags, mac = parts[0], parts[1], parts[2], parts[3].lower()
+                if flags == "0x0" or not mac.startswith(BLUEVIEW_OUI):
+                    continue
+                try:
+                    ipaddress.IPv4Address(ip)
+                    ips.append(ip)
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return ips
+
+
+def _parse_hint(hint, default_port=PORT):
+    text = str(hint or "").strip()
+    if not text:
+        return None
+    p = default_port
+    if text.count(":") == 1:
+        text, p_str = text.rsplit(":", 1)
+        if not p_str.isdigit():
+            return None
+        p = int(p_str)
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast:
+        return None
+    return str(addr), p
+
+
+def _local_candidates(ifaces, hints=(), port=PORT, arp_path="/proc/net/arp"):
+    """Collects local candidate (host, port, bind_ip) triples for unicast UDP + TCP fallback.
+
+    Includes:
+    - factory-default .45 on every active local private /24 subnet (e.g. 192.168.1.45, 192.168.2.45)
+    - any BlueView OUI (00:0c:c6) neighbor in /proc/net/arp on a local subnet
+    - explicit caller hints (e.g. GUI's last IP)
+    """
+    local_ips = {ip for ip, _ in ifaces}
+    nets = []
+    for ip, mask in ifaces:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            net_obj = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+        except ValueError:
+            continue
+        if not addr.is_loopback:
+            nets.append((ip, net_obj))
+
+    def bind_for(host_ip):
+        addr = ipaddress.IPv4Address(host_ip)
+        if addr.is_loopback:
+            return None
+        for lip, nobj in nets:
+            if addr in nobj:
+                return lip
+        return None
+
+    seen = {}
+    # 1. Explicit hints
+    for h in hints or ():
+        parsed = _parse_hint(h, port)
+        if parsed is None:
+            continue
+        hip, hp = parsed
+        if hip in local_ips and not ipaddress.IPv4Address(hip).is_loopback:
+            continue
+        seen.setdefault((hip, hp), bind_for(hip))
+
+    # 2. Automatic local-subnet candidates only on the default sonar port
+    if port == PORT:
+        for lip, nobj in nets:
+            if nobj.prefixlen == 24 and ipaddress.IPv4Address(lip).is_private:
+                cand = str(nobj.network_address + 45)
+                if cand != lip:
+                    seen.setdefault((cand, port), lip)
+        for aip in _arp_blueview_ips(arp_path):
+            bip = bind_for(aip)
+            if bip is not None and aip != bip:
+                seen.setdefault((aip, port), bip)
+
+    return [(hip, hp, bip) for (hip, hp), bip in seen.items()]
+
+
+def _tcp_probe_one(host, port, bind_ip, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        if bind_ip is not None:
+            s.bind((bind_ip, 0))
+        if s.connect_ex((host, port)) == 0:
+            return (host, port)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def _tcp_probe_candidates(candidates, timeout=0.45):
+    if not candidates:
+        return []
+    hits = []
+    with ThreadPoolExecutor(max_workers=min(len(candidates), 12)) as pool:
+        futs = [pool.submit(_tcp_probe_one, h, p, b, timeout) for h, p, b in candidates]
+        for fut in futs:
+            res = fut.result()
+            if res is not None:
+                hits.append(res)
+    return hits
+
+
+def discover(timeout=2.0, port=PORT, hints=(), tcp_fallback=True, retry_interval=0.45):
+    """Discovers P900/M900 sonars on all local interfaces → list of dicts (Host, Port, UUID…).
+
+    Resends DiscoveryRequest bursts every `retry_interval` s via multicast (224.192.45.34),
+    directed subnet broadcast, and unicast to local candidate IPs (.45 on active /24s, BlueView
+    ARP neighbors, and `hints`). If `tcp_fallback` is True, candidates that did not answer UDP
+    receive a fast parallel TCP port check bound to their local interface.
+    """
+    ifaces = _local_ifaces()
+    candidates = _local_candidates(ifaces, hints=hints, port=port)
+    found, seen_endpoints, sock_targets = {}, set(), []
+    socks = []
+    try:
+        for ip, mask in ifaces:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                except OSError:
+                    pass
                 s.bind((ip, 0))
-                s.sendto(udp_envelope(0, message(DISCOVERY_REQ)), (DISCOVERY_GROUP, port))
                 s.setblocking(False)
+                targets = [(DISCOVERY_GROUP, port)]
+                try:
+                    addr = ipaddress.IPv4Address(ip)
+                    if not addr.is_loopback:
+                        net_obj = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+                        if net_obj.prefixlen < 31:
+                            targets.append((str(net_obj.broadcast_address), port))
+                except ValueError:
+                    pass
+                for hip, hp, bip in candidates:
+                    if bip == ip or (bip is None and ip == "127.0.0.1" and hip.startswith("127.")):
+                        targets.append((hip, hp))
                 socks.append(s)
+                sock_targets.append((s, list(dict.fromkeys(targets))))
             except OSError:
                 s.close()
+
         end = time.monotonic() + max(0.0, float(timeout))
+        step = max(0.1, float(retry_interval))
+        next_send = 0.0
+        counter = 0
         while socks:
+            now = time.monotonic()
+            if now >= next_send:
+                pkt = udp_envelope(counter, message(DISCOVERY_REQ))
+                for s, targets in sock_targets:
+                    for dst in targets:
+                        try:
+                            s.sendto(pkt, dst)
+                        except OSError:
+                            pass
+                counter += 1
+                next_send = now + step
             rem = end - time.monotonic()
             if rem <= 0:
                 break
-            readable, _, _ = select.select(socks, [], [], min(rem, 0.1))
+            wait = min(rem, max(0.02, next_send - time.monotonic()), 0.1)
+            readable, _, _ = select.select(socks, [], [], wait)
             for s in readable:
                 while True:
                     try:
@@ -363,10 +552,23 @@ def discover(timeout=2.0, port=PORT):
                         continue
                     info = dict(el.attrib)
                     info.setdefault("Host", addr[0])
-                    found.setdefault(info.get("UUID") or info["Host"], info)
+                    info.setdefault("Port", str(port))
+                    info.setdefault("Via", "udp")
+                    key = info.get("UUID") or f"{info['Host']}:{info['Port']}"
+                    found.setdefault(key, info)
+                    seen_endpoints.add((info["Host"], int(info["Port"])))
     finally:
         for s in socks:
             s.close()
+
+    if tcp_fallback and candidates:
+        missing = [(h, p, b) for h, p, b in candidates if (h, p) not in seen_endpoints]
+        for h, p in _tcp_probe_candidates(missing, timeout=min(0.45, max(0.15, float(timeout) * 0.25))):
+            key = f"{h}:{p}"
+            if (h, p) not in seen_endpoints:
+                found.setdefault(key, {"Host": h, "Port": str(p), "UUID": "", "Via": "tcp"})
+                seen_endpoints.add((h, p))
+
     return list(found.values())
 
 

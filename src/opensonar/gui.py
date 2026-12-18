@@ -722,7 +722,9 @@ def build(service=None, settings=None):
 
         # --- connection ---
         def discover(self):
-            found = self._call(self.c.discover, 2.0)
+            hint = self.ip.text().strip()
+            hints = [hint] if hint else []
+            found = self._call(self.c.discover, 2.5, hints=hints)
             if found is None:
                 return
             self.found.setRowCount(0)
@@ -736,8 +738,12 @@ def build(service=None, settings=None):
                                        ip if family or str(port) == "1149" else f"{ip}:{port}")):
                     self.found.setItem(r, k, QtWidgets.QTableWidgetItem(str(v)))
                 self.found.item(r, 2).setData(QtCore.Qt.UserRole, (family, a.get("SystemType")))
-                if family:                                     # the beacon says whether another program has it
+                if a.get("Connected"):
+                    state = "connected"
+                elif family:                                   # the beacon says whether another program has it
                     state = "busy (another program)" if a.get("Busy") else "free"
+                elif a.get("Busy"):
+                    state = "busy (another program)"
                 else:
                     state = "unreachable" if a.get("ProbeError") else "free"
                 self.found.setItem(r, 3, QtWidgets.QTableWidgetItem(state))

@@ -148,10 +148,15 @@ def discover(timeout=2.0, port=BEACON_PORT):
     """Sonars heard during `timeout` s: [dict(host, serial, system_type, busy)]."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
     s.bind(("", port))
-    found, end = {}, time.time() + timeout
+    found, end = {}, time.monotonic() + max(0.0, float(timeout))
     try:
-        while (left := end - time.time()) > 0:
+        while (left := end - time.monotonic()) > 0:
             s.settimeout(left)
             try:
                 data, (host, _) = s.recvfrom(256)
