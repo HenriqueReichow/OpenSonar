@@ -76,6 +76,27 @@ class TestLive(unittest.TestCase):
                                                  aris_net.SET_ACOUSTICS, aris_net.SET_SALINITY,
                                                  aris_net.SET_FOCUS])
 
+    def test_salinity_and_settings_of_other_families(self):
+        from opensonar.sdk import ApiError
+        with self.open() as s:
+            h = s.heads[0]
+            h.ping()
+            self.assertEqual(self.emu.salinity, 0)              # fresh water when connecting
+            h.adjust_fluid_type("saltwater")
+            for _ in range(50):
+                if self.emu.salinity == 35:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(self.emu.salinity, 35)
+            h.adjust_fluid_type(15)
+            with self.assertRaises(aris_net.ArisNetError):
+                h.adjust_fluid_type(20)                          # the sonar takes only 0, 15 and 35
+            with self.assertRaises(ApiError):
+                h.adjust_sound_speed(1500)                       # the sonar works it out itself
+            for call in (s.network_settings, s.revert_factory_settings, lambda: s.set_network_settings(ip="1.2.3.4")):
+                with self.assertRaises(ApiError):
+                    call()
+
     def test_adjust_range_and_gain(self):
         with self.open() as s:
             h = s.heads[0]

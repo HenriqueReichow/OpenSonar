@@ -58,6 +58,7 @@ GAIN = (0.0, 24.0)                           # dB
 CYCLE_MARGIN = 360                           # µs after the last sample before the next ping
 PINGS_PER_FRAME = {1: 3, 3: 6, 6: 4, 9: 8}
 NOMINAL_SOUND_SPEED = 1500.0                 # m/s, until the first frame tells the real one
+SALINITY = {"freshwater": 0, "brackish": 15, "saltwater": 35}   # ppt; the sonar takes only these
 
 
 class ArisNetError(OpenSonarError):
@@ -217,6 +218,7 @@ class ArisNet:
         self.focus = d.pop("focus")
         self.settings = dict(d, cookie=0, enable_transmit=1, enable_150v=1)
         self.sound_speed = NOMINAL_SOUND_SPEED
+        self.salinity = 0                    # the sonar works out the sound speed from it and its temperature
         self.frames_received, self.last_frame_time, self.reconnects = 0, None, 0
         self.connected_at, self.warning = time.time(), None
         self._parts = {}                     # frame index → [header, bytearray, received bytes]
@@ -261,7 +263,7 @@ class ArisNet:
         self._send(SET_DATETIME, encode([(1, f"{t.tm_year}-{months[t.tm_mon - 1]}-{t.tm_mday:02d} "
                                             f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}")]))
         self._send_acoustics()
-        self._send(SET_SALINITY, encode([(1, 0)]))
+        self._send(SET_SALINITY, encode([(1, self.salinity)]))
         self._send(SET_FOCUS, encode([(2, float(self.focus))]))
 
     def _send(self, kind, sub=b""):
@@ -352,6 +354,25 @@ class ArisNet:
                 self._tcp.sendall(command(SET_ACOUSTICS, acoustics_message(self.settings)))
             except OSError as e:
                 raise ArisNetError(f"adjust_gain failed: {e}") from None
+
+    def adjust_salinity(self, salinity):
+        """0 (fresh), 15 (brackish) or 35 (salt water) ppt, or one of SALINITY's names. The sonar sets its
+        sound speed from it; the frames that follow carry the new value."""
+        value = SALINITY.get(str(salinity).strip().lower(), salinity)
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = None
+        if value not in SALINITY.values():
+            raise ArisNetError(f"salinity must be 0, 15 or 35 ppt, or {', '.join(SALINITY)} (got {salinity!r})")
+        with self._lock:
+            self.salinity = value
+            if self._tcp is None:
+                raise ArisNetError("not connected")
+            try:
+                self._tcp.sendall(command(SET_SALINITY, encode([(1, value)])))
+            except OSError as e:
+                raise ArisNetError(f"adjust_salinity failed: {e}") from None
 
     def _fit_timing(self):
         """Cycle period ≥ delay + samples × period + 360 µs, and frame period > cycle × pings per frame."""

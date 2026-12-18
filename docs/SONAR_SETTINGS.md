@@ -60,6 +60,9 @@ The sound speed sets the range of every sample, so it must match the water: abou
   `"freshwater"` or `"saltwater"`.
 - Python: `head.adjust_sound_speed(1500)`, `head.adjust_fluid_type("freshwater")`.
 
+**`.aris` family:** only the water type, `freshwater`, `brackish` or `saltwater` (0/15/35 ppt): the sonar
+works out the sound speed from it and its own temperature (`opensonar ctl sound_speed 0 saltwater`).
+
 For a recording, the images can be made again with another sound speed without changing the file:
 `image` command with `sound_speed` (replay only).
 

@@ -115,7 +115,8 @@ class Head:
         self.sonar._adjust(self.index, "sound_speed", speed)
 
     def adjust_fluid_type(self, fluid):
-        """Sets fluid preset ('saltwater'/0 -> 1540 m/s, 'freshwater'/1 -> 1480 m/s) on a live sonar."""
+        """Water type on a live sonar: P900/M900 'saltwater'/0 → 1540 m/s, 'freshwater'/1 → 1480 m/s;
+        .aris family 'freshwater', 'brackish' or 'saltwater' (0/15/35 ppt; the sonar sets the sound speed)."""
         self.sonar._adjust(self.index, "fluid_type", fluid)
 
     def adjust_ping_interval(self, milliseconds):
@@ -276,18 +277,62 @@ class FileSonar(Sonar):
 
 
 class LiveSonar(Sonar):
-    """A sonar on the network (real or emulated), through the native driver (opensonar.net)."""
+    """A sonar on the network (real or emulated), through the native driver (opensonar.net).
+
+    If the connection drops (cable, power, the sonar rebooting), `ping` raises NoPing while it reconnects,
+    once a second, and applies again the range, gain, TVG, sound speed and ping interval set through this
+    object. `warning` and `link_status()` report it, as for the .aris family."""
     live = True
+    RECONNECT_DELAY = 1.0                    # s between reconnection attempts
 
     def __init__(self, host, **options):
         super().__init__(host)
         from .net import NetSonar
+        self._options = options
         self._net = NetSonar(host, **options)
         r = self._net
         self.sonar_type, self.name, self.serial, self.firmware = r.sonar_type, r.name, r.serial, r.firmware
         self.fpga = r.fpga
         self.heads = [Head(self, i, c) for i, c in enumerate(r.heads)]
         self._lock = threading.Lock()        # one request at a time on the connection
+        self._settings = {}                  # head → {what: value} to apply again after a reconnection
+        self.warning, self.reconnects, self.pings_received = None, 0, 0
+        self.connected_at, self.last_ping_time, self._next_attempt = time.time(), None, 0.0
+
+    def link_status(self):
+        """Pings received, seconds since the last one, reconnections, warning."""
+        age = None if self.last_ping_time is None else time.time() - self.last_ping_time
+        return {"frames": self.pings_received, "since_last_frame": age, "reconnects": self.reconnects,
+                "connected_for": time.time() - self.connected_at, "warning": self.warning,
+                "streams": False}                 # pings only come when asked for: no "no frames" warning
+
+    def drop_queued(self):
+        """Nothing is queued: each ping is requested when needed."""
+
+    def _reconnect(self, error):
+        """One attempt (at most every RECONNECT_DELAY s); NoPing either way, the caller asks again."""
+        from .net import NetError, NetSonar
+        if self.warning is None or not self.warning.startswith("connection"):
+            self.warning = f"connection to the sonar lost ({error}); reconnecting"
+        wait = self._next_attempt - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._next_attempt = time.monotonic() + self.RECONNECT_DELAY
+        self._net.close()
+        try:
+            net = NetSonar(self.source, **self._options)
+        except (NetError, OSError) as e:
+            self._net._error = e
+            raise NoPing(self.warning) from None
+        self._net = net
+        for head, cfg in zip(self.heads, net.heads):
+            head.config = cfg
+        for head, settings in self._settings.items():
+            for what, value in settings.items():
+                self._apply(head, what, value)
+        self.reconnects += 1
+        self.warning = f"reconnected to the sonar at {time.strftime('%H:%M:%S')} ({self.reconnects} reconnection(s))"
+        raise NoPing(self.warning)
 
     @property
     def clock_offset(self):
@@ -318,25 +363,40 @@ class LiveSonar(Sonar):
         return None
 
     def _ping(self, head, i, timeout=None):
+        from .net import NetError
         with self._lock:
-            return self._net.ping(head)
+            try:
+                p = self._net.ping(head)
+            except (NetError, OSError) as e:
+                self._reconnect(e)
+            self.pings_received += 1
+            self.last_ping_time = time.time()
+            return p
 
     def _adjust(self, head, what, value):
-        lo, hi = self.heads[head].limits
         with self._lock:
-            if what == "range":
-                start, stop = value
-                self._net.adjust_range(head, max(float(start), lo), min(float(stop), hi))
-            elif what == "gain":
-                self._net.adjust_gain(head, value)
-            elif what == "tvg":
-                self._net.adjust_tvg(head, value)
+            self._apply(head, what, value)
+            self._settings.setdefault(head, {})[what] = value
+            if what == "fluid_type":                 # the same setting as the sound speed
+                self._settings[head].pop("sound_speed", None)
             elif what == "sound_speed":
-                self._net.adjust_sound_speed(head, value)
-            elif what == "fluid_type":
-                self._net.adjust_fluid_type(head, value)
-            elif what == "ping_interval":
-                self._net.adjust_ping_interval(head, value)
+                self._settings[head].pop("fluid_type", None)
+
+    def _apply(self, head, what, value):
+        lo, hi = self.heads[head].limits
+        if what == "range":
+            start, stop = value
+            self._net.adjust_range(head, max(float(start), lo), min(float(stop), hi))
+        elif what == "gain":
+            self._net.adjust_gain(head, value)
+        elif what == "tvg":
+            self._net.adjust_tvg(head, value)
+        elif what == "sound_speed":
+            self._net.adjust_sound_speed(head, value)
+        elif what == "fluid_type":
+            self._net.adjust_fluid_type(head, value)
+        elif what == "ping_interval":
+            self._net.adjust_ping_interval(head, value)
 
     def network_settings(self):
         with self._lock:
@@ -526,20 +586,13 @@ class LiveArisSonar(Sonar):
                 self._net.adjust_range(max(float(start), lo), min(float(stop), hi))
             elif what == "gain":
                 self._net.adjust_gain(value)
+            elif what == "fluid_type":
+                self._net.adjust_salinity(value)
+            elif what == "sound_speed":
+                raise ApiError("a sonar of the .aris family works out the sound speed from its temperature and "
+                               "the salinity: use adjust_fluid_type('freshwater'|'brackish'|'saltwater')")
             else:
                 raise ApiError(f"{what} cannot be adjusted on this sonar")
-
-    def network_settings(self):
-        with self._lock:
-            return self._net.network_settings()
-
-    def set_network_settings(self, **kwargs):
-        with self._lock:
-            return self._net.set_network_settings(**kwargs)
-
-    def revert_factory_settings(self, verify=True):
-        with self._lock:
-            return self._net.revert_factory_settings(verify=verify)
 
     def close(self):
         self._net.close()
