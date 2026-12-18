@@ -227,7 +227,7 @@ def validate_network_settings(ns):
 
 
 def network_to_xml(ns):
-    """NetworkSettings → <Sonar><network>…</network></Sonar> matching the sonar's wire format."""
+    """NetworkSettings → <Sonar><network>…</network></Sonar> as the sonar accepts it (docs/PROTOCOL.md §4.5)."""
     validate_network_settings(ns)
     sonar = ET.Element("Sonar")
     net_el = ET.SubElement(sonar, "network")

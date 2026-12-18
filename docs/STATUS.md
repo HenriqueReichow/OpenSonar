@@ -53,7 +53,11 @@
   vectorised delta codec, cached image tables (XY output unchanged, checked on every format), ping queues
   bounded to 16, GUI no longer waits on the service, web page input checks, malformed `.glf`/`.ddf`,
   ROS 2 stamps (`tests/test_hardening.py`).
-- **Tests**: 157 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Sonar settings (PR #5, 2026-12-18)**: sonar IP address and factory reset (`opensonar ip`, GUI, service),
+  sound speed / water type, ping interval, external trigger, temperature status, range profile, image
+  options, discovery that also finds sonars on other subnets (`SONAR_SETTINGS.md`). Checked by the
+  author on a real P900-130; images unchanged when the options are not used.
+- **Tests**: 175 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two

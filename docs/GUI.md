@@ -54,6 +54,12 @@ checks that the sonar answers. The .deb creates the profile at install time; the
 install create it, for your user, the first time you press the button ([`INSTALL.md`](INSTALL.md)).
 The sonar answers about 40 s after power-on.
 
+To give the sonar another address (for example on a vehicle network that is not 192.168.1.x), connect
+to it and press **Sonar IP settings…**: [`SONAR_SETTINGS.md`](SONAR_SETTINGS.md). The **Sonar Info** box shows
+its temperature, sound speed, ping interval and trigger; **Acquisition** sets the sound speed (fresh or
+salt water) and the ping interval; **Display → Range profile overlay** draws the nearest/strongest echo
+of each beam.
+
 ## The service
 - When the window opens, it looks for the service on 127.0.0.1:4545. If none is running, it starts
   one (`python -m opensonar server`) and stops it when the window closes.

@@ -334,10 +334,14 @@ opensonar gui
 opensonar export FILE.son|FILE.aris|FILE.ddf DIR/ [--format png|tiff|npy|npz|mp4 ...] [--type xy|rtheta] [--ping N]
 opensonar live IP|FILE.son [--head N] [--range [START] STOP] [--gain G] [--tvg T]
                          [--npz DIR] [--record FILE.son] [--pings N] [--no-window]
-opensonar discover [--timeout S]
+opensonar discover [--timeout S] [--hint IP] [--no-tcp-fallback]
+opensonar ip SONAR_IP [--set NEW_IP] [--mask M] [--gateway GW] [--dhcp] [--dhcp-server on|off] [--factory-reset]
 opensonar server [IP|FILE.son] [--head N ...] [--image] [--record FILE.son] [--bind ADDR]
 opensonar ctl status|heads|discover|connect|range|gain|tvg|start|stop|record|stop_record|mark|seek|step|quit [ARGS]
+opensonar ctl sonar_status|sonar_network | sound_speed HEAD MPS|freshwater|saltwater | ping_interval HEAD MS | trigger ...
 ```
+Changing the sonar's IP address, sound speed, ping interval, trigger and status:
+[`docs/SONAR_SETTINGS.md`](docs/SONAR_SETTINGS.md).
 
 ---
 
