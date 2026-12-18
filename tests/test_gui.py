@@ -485,3 +485,30 @@ def test_frame_heads_turn_the_service_images_back_on(qtbot, server, tmp_path):
     assert w.local_images is False and w.c.status()["image"] is True
     w.btn_stop.click()
     w.close()
+
+
+def test_sonar_network_gui_and_server(qtbot, window, server):
+    from test_net import _start_mock_sonar
+    port, state, close = _start_mock_sonar()
+    w = window
+    try:
+        assert not w.btn_sonar_net.isEnabled()
+        assert w.connect_to(f"127.0.0.1:{port}", sync_clock=False)
+        assert w.info["supports_network"] is True
+        assert w.btn_sonar_net.isEnabled()
+        cur = w.c.sonar_network()
+        assert cur["ip"] == "192.168.1.45" and cur["dhcp_server"] is True
+        r = w.apply_sonar_network(ip="192.168.2.45", mask="255.255.255.0", gateway="",
+                                  dhcp_client=False, dhcp_server=False)
+        assert r["restart_required"] is True
+        assert r["network"]["ip"] == "192.168.2.45" and r["network"]["dhcp_server"] is False
+        assert w.ip.text() == "192.168.2.45"
+        assert w.settings.value("last_ip") == "192.168.2.45"
+        r2 = w.revert_sonar_factory()
+        assert r2["network"]["ip"] == "192.168.1.45"
+        assert w.ip.text() == "192.168.1.45"
+        assert state["commits"] == [0, 2]
+        w.disconnect()
+        assert not w.btn_sonar_net.isEnabled()
+    finally:
+        close()

@@ -162,6 +162,9 @@ def build(service=None, settings=None):
             self._ruler_line = pg.PlotDataItem(pen=pg.mkPen(RULER, width=2), symbol="o", symbolSize=7,
                                                symbolBrush=RULER)
             self._ruler_text = pg.TextItem(color=RULER, anchor=(0, 1))
+            self._profile_line = pg.PlotDataItem(pen=pg.mkPen("#38bdf8", width=2))
+            self._profile_line.setVisible(False)
+            self.addItem(self._profile_line)
             self.addItem(self._ruler_line)
             self.addItem(self._ruler_text)
             self.scene().sigMouseMoved.connect(self._moved)
@@ -260,6 +263,14 @@ def build(service=None, settings=None):
             self.ruler_points, self.ruler_distance = [], None
             self._ruler_line.setData([], [])
             self._ruler_text.setText("")
+
+        def set_profile(self, xs, ys):
+            self._profile_line.setVisible(True)
+            self._profile_line.setData(xs, ys, connect="finite")
+
+        def clear_profile(self):
+            self._profile_line.setVisible(False)
+            self._profile_line.setData([], [])
 
     def format_boxes(form, chosen, available):
         boxes = {}
@@ -363,6 +374,94 @@ def build(service=None, settings=None):
                         formats=[f for f, b in self.boxes.items() if b.isChecked()], kind=self.kind.currentText(),
                         out_dir=self.out.text())
 
+    class SonarNetworkDialog(QtWidgets.QDialog):
+        """View or change a connected P900/M900 sonar's stored IPv4 settings."""
+
+        def __init__(self, parent, current, label=""):
+            super().__init__(parent)
+            self.setWindowTitle(f"Sonar IP settings — {label}" if label else "Sonar IP settings")
+            self.action = None
+            form = QtWidgets.QFormLayout(self)
+            self.mode = QtWidgets.QComboBox()
+            self.mode.addItem("Static IP", False)
+            self.mode.addItem("DHCP client", True)
+            self.mode.setCurrentIndex(1 if current.get("dhcp_client") else 0)
+            self.mode.currentIndexChanged.connect(self._mode_changed)
+            form.addRow("Address mode", self.mode)
+            self.ip = QtWidgets.QLineEdit(str(current.get("ip", "")))
+            self.ip.setPlaceholderText("e.g. 192.168.2.45")
+            form.addRow("IPv4 address", self.ip)
+            self.mask = QtWidgets.QLineEdit(str(current.get("mask", "255.255.255.0")))
+            self.mask.setPlaceholderText("255.255.255.0")
+            form.addRow("Subnet mask", self.mask)
+            self.gateway = QtWidgets.QLineEdit(str(current.get("gateway", "")))
+            self.gateway.setPlaceholderText("optional")
+            form.addRow("Gateway", self.gateway)
+            self.dhcp_server = QtWidgets.QCheckBox("Enable sonar DHCP server")
+            self.dhcp_server.setChecked(bool(current.get("dhcp_server", False)))
+            self.dhcp_server.setToolTip("Disable when sharing a network with BlueOS or another DHCP server")
+            form.addRow(self.dhcp_server)
+            self.error = QtWidgets.QLabel()
+            self.error.setStyleSheet(f"color: {theme.CORAL}")
+            self.error.setWordWrap(True)
+            self.error.setVisible(False)
+            form.addRow(self.error)
+            note = QtWidgets.QLabel(
+                "Record the new IP before saving. Changes take effect after power-cycling the sonar "
+                "(leave power off for at least 10 seconds, then wait ~45 s to boot)."
+            )
+            note.setWordWrap(True)
+            form.addRow(note)
+            row = QtWidgets.QHBoxLayout()
+            self.btn_factory = QtWidgets.QPushButton("Revert to factory (192.168.1.45)")
+            theme.set_role(self.btn_factory, "danger")
+            self.btn_factory.clicked.connect(self._factory_clicked)
+            box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+            btn_save = box.button(QtWidgets.QDialogButtonBox.Save)
+            btn_save.setText("Save to sonar")
+            theme.set_role(btn_save, "primary")
+            box.accepted.connect(self._save_clicked)
+            box.rejected.connect(self.reject)
+            row.addWidget(self.btn_factory)
+            row.addStretch(1)
+            row.addWidget(box)
+            form.addRow(row)
+            self._mode_changed()
+
+        def _mode_changed(self, *_):
+            dhcp = bool(self.mode.currentData())
+            for w in (self.ip, self.mask, self.gateway):
+                w.setEnabled(not dhcp)
+            if dhcp:
+                self.dhcp_server.setChecked(False)
+            self.dhcp_server.setEnabled(not dhcp)
+
+        def values(self):
+            dhcp = bool(self.mode.currentData())
+            return dict(
+                ip=self.ip.text().strip(),
+                mask=self.mask.text().strip(),
+                gateway=self.gateway.text().strip(),
+                dhcp_client=dhcp,
+                dhcp_server=False if dhcp else self.dhcp_server.isChecked(),
+            )
+
+        def _save_clicked(self):
+            from .net import NetworkSettings, validate_network_settings
+            try:
+                validate_network_settings(NetworkSettings.from_dict(self.values()))
+            except ValueError as e:
+                self.error.setText(str(e))
+                self.error.setVisible(True)
+                return
+            self.error.setVisible(False)
+            self.action = "save"
+            self.accept()
+
+        def _factory_clicked(self):
+            self.action = "factory"
+            self.accept()
+
     class MainWindow(QtWidgets.QMainWindow):
         def __init__(self, service, settings):
             super().__init__()
@@ -382,6 +481,7 @@ def build(service=None, settings=None):
             self._configs = {}                   # head → (config_id, HeadConfig) for the images made here
             self._rate = []
             self.status = {}
+            self._last_hw_shown = None
             self.recording, self.video = None, None      # (base path, formats), MP4 writer
             self._restored = False
             self._build()
@@ -448,12 +548,16 @@ def build(service=None, settings=None):
             row.addWidget(self.btn_connect_ip)
             self.btn_open = W.QPushButton("Open recording…")
             self.btn_open.clicked.connect(self.open_file)
+            self.btn_sonar_net = W.QPushButton("Sonar IP settings…")
+            self.btn_sonar_net.setToolTip("View or change the connected P900/M900 sonar's IPv4 settings")
+            self.btn_sonar_net.clicked.connect(self.configure_sonar_network)
             self.btn_disconnect = W.QPushButton("Disconnect")
             self.btn_disconnect.clicked.connect(self.disconnect)
             for w in (self.btn_discover, self.found, self.btn_connect_sel):
                 lay.addWidget(w)
             lay.addLayout(row)
             lay.addWidget(self.btn_open)
+            lay.addWidget(self.btn_sonar_net)
             lay.addWidget(self.btn_disconnect)
             col.addWidget(g)
 
@@ -464,6 +568,24 @@ def build(service=None, settings=None):
             self.heads.setMaximumHeight(130)
             self.heads.itemChanged.connect(self._heads_changed)
             lay.addWidget(self.heads)
+            col.addWidget(g)
+
+            # sonar info / live telemetry
+            g = W.QGroupBox("Sonar Info")
+            form = W.QFormLayout(g)
+            self.info_device = W.QLabel("—")
+            self.info_device.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            self.info_temp = W.QLabel("—")
+            self.info_speed = W.QLabel("—")
+            self.info_interval = W.QLabel("—")
+            self.info_trigger = W.QLabel("—")
+            self.info_profile = W.QLabel("Off")
+            form.addRow("Device", self.info_device)
+            form.addRow("Temperature", self.info_temp)
+            form.addRow("Sound speed", self.info_speed)
+            form.addRow("Ping interval", self.info_interval)
+            form.addRow("HW trigger", self.info_trigger)
+            form.addRow("Range profile", self.info_profile)
             col.addWidget(g)
 
             # acquisition
@@ -496,6 +618,54 @@ def build(service=None, settings=None):
                 s.editingFinished.connect(lambda name=name: self.apply_setting(name))
             form.addRow("Gain", self.gain)
             form.addRow("TVG", self.tvg)
+            # sound speed & fluid preset
+            row = W.QHBoxLayout()
+            self.fluid = W.QComboBox()
+            self.fluid.addItem("Custom", None)
+            self.fluid.addItem("Saltwater (1540)", 1540)
+            self.fluid.addItem("Freshwater (1480)", 1480)
+            self.fluid.currentIndexChanged.connect(self._fluid_changed)
+            self.sound_speed = W.QSpinBox()
+            self.sound_speed.setRange(500, 2500)
+            self.sound_speed.setSuffix(" m/s")
+            self.sound_speed.setValue(1500)
+            self.sound_speed.setKeyboardTracking(False)
+            self.sound_speed.editingFinished.connect(self.apply_sound_speed)
+            row.addWidget(self.fluid, 1)
+            row.addWidget(self.sound_speed)
+            form.addRow("Sound speed", row)
+            # ping interval
+            self.ping_interval = W.QSpinBox()
+            self.ping_interval.setRange(0, 10000)
+            self.ping_interval.setSingleStep(50)
+            self.ping_interval.setSuffix(" ms")
+            self.ping_interval.setSpecialValueText("0 ms (auto)")
+            self.ping_interval.setKeyboardTracking(False)
+            self.ping_interval.editingFinished.connect(self.apply_ping_interval)
+            form.addRow("Ping interval", self.ping_interval)
+            # external hardware trigger
+            row = W.QHBoxLayout()
+            self.trig_mode = W.QComboBox()
+            self.trig_mode.addItem("Off", "disable")
+            self.trig_mode.addItem("Input", "input")
+            self.trig_mode.addItem("Output", "output")
+            self.trig_mode.currentIndexChanged.connect(self._trig_mode_changed)
+            self.trig_delay = W.QSpinBox()
+            self.trig_delay.setRange(0, 100)
+            self.trig_delay.setSuffix(" ms")
+            self.trig_delay.setToolTip("Input trigger delay (0..100 ms)")
+            self.trig_event = W.QComboBox()
+            self.trig_event.addItem("Start TX", "start_tx")
+            self.trig_event.addItem("End TX", "end_tx")
+            self.trig_event.addItem("End Acq", "end_acq")
+            self.btn_trig_apply = W.QPushButton("Set")
+            self.btn_trig_apply.clicked.connect(self.apply_trigger)
+            row.addWidget(self.trig_mode)
+            row.addWidget(self.trig_delay)
+            row.addWidget(self.trig_event)
+            row.addWidget(self.btn_trig_apply)
+            form.addRow("HW trigger", row)
+            self._trig_mode_changed()
             row = W.QHBoxLayout()
             self.btn_start = W.QPushButton("Start")
             self.btn_start.clicked.connect(self.start)
@@ -549,6 +719,66 @@ def build(service=None, settings=None):
             self.grid.toggled.connect(self._grid_changed)
             form.addRow(self.smooth)
             form.addRow(self.grid)
+            # image generator overrides (resolution policy, replay sound speed, noise/clipping thresholds)
+            self.res_policy = W.QComboBox()
+            for label, val in (("Auto", "auto"), ("High", "high"), ("Medium", "medium"), ("Low", "low")):
+                self.res_policy.addItem(label, val)
+            self.res_policy.currentIndexChanged.connect(self._image_opts_changed)
+            form.addRow("Resolution", self.res_policy)
+            self.replay_c = W.QSpinBox()
+            self.replay_c.setRange(0, 2500)
+            self.replay_c.setSuffix(" m/s")
+            self.replay_c.setSpecialValueText("auto (from sonar/file)")
+            self.replay_c.setKeyboardTracking(False)
+            self.replay_c.editingFinished.connect(self._image_opts_changed)
+            form.addRow("Speed override", self.replay_c)
+            row = W.QHBoxLayout()
+            self.noise_thr = W.QDoubleSpinBox()
+            self.noise_thr.setRange(0.0, 1.0)
+            self.noise_thr.setSingleStep(0.05)
+            self.noise_thr.setDecimals(2)
+            self.noise_thr.setPrefix("noise ")
+            self.noise_thr.setValue(0.0)
+            self.noise_thr.setKeyboardTracking(False)
+            self.noise_thr.editingFinished.connect(self._image_opts_changed)
+            self.clip_thr = W.QDoubleSpinBox()
+            self.clip_thr.setRange(0.0, 1.0)
+            self.clip_thr.setSingleStep(0.05)
+            self.clip_thr.setDecimals(2)
+            self.clip_thr.setPrefix("clip ")
+            self.clip_thr.setValue(1.0)
+            self.clip_thr.setKeyboardTracking(False)
+            self.clip_thr.editingFinished.connect(self._image_opts_changed)
+            row.addWidget(self.noise_thr)
+            row.addWidget(self.clip_thr)
+            form.addRow("Thresholds", row)
+            # 1D range profile contour overlay
+            self.profile_on = W.QCheckBox("Range profile overlay")
+            self.profile_on.toggled.connect(self._profile_changed)
+            form.addRow(self.profile_on)
+            row = W.QHBoxLayout()
+            self.profile_thr = W.QSpinBox()
+            self.profile_thr.setRange(0, 65535)
+            self.profile_thr.setSingleStep(250)
+            self.profile_thr.setValue(1000)
+            self.profile_thr.setPrefix("thr ")
+            self.profile_thr.setKeyboardTracking(False)
+            self.profile_thr.editingFinished.connect(self._profile_changed)
+            self.profile_start = W.QDoubleSpinBox()
+            self.profile_start.setRange(0.0, 200.0)
+            self.profile_start.setDecimals(1)
+            self.profile_start.setSuffix(" m")
+            self.profile_start.setValue(0.0)
+            self.profile_start.setKeyboardTracking(False)
+            self.profile_start.editingFinished.connect(self._profile_changed)
+            self.profile_mode = W.QComboBox()
+            self.profile_mode.addItem("Max", "max")
+            self.profile_mode.addItem("First", "first")
+            self.profile_mode.currentIndexChanged.connect(self._profile_changed)
+            row.addWidget(self.profile_thr)
+            row.addWidget(self.profile_start)
+            row.addWidget(self.profile_mode)
+            form.addRow("Profile", row)
             col.addWidget(g)
             col.addStretch(1)
 
@@ -571,13 +801,15 @@ def build(service=None, settings=None):
             self.status_rate = W.QLabel()
             self.status_lost = W.QLabel()
             self.status_utc = W.QLabel()
+            self.status_temp = W.QLabel()
             self.status_clock = W.QLabel()
             self.status_link = W.QLabel()                      # streaming sonars: no frames, reconnections
             self.status_link.setStyleSheet(f"color: {theme.WARN}; font-weight: bold")
             self.statusBar().addWidget(self.status_conn, 1)
             self.statusBar().addWidget(self.status_link)
             self.statusBar().addWidget(self.status_cursor)
-            for w in (self.status_rec, self.status_rate, self.status_lost, self.status_utc, self.status_clock):
+            for w in (self.status_rec, self.status_rate, self.status_lost, self.status_temp,
+                      self.status_utc, self.status_clock):
                 self.statusBar().addPermanentWidget(w)
             self._manual_widgets = (self.sensitivity, self.intensity, self.gamma)
             self._display_changed()
@@ -709,6 +941,33 @@ def build(service=None, settings=None):
             live = bool(on and self.info and self.info["live"])
             for w in (self.range_slider, self.range_start, self.range_stop, self.gain, self.tvg):
                 w.setEnabled(live)
+            p_live = bool(live and self.info.get("supports_status"))
+            for w in (self.fluid, self.sound_speed, self.ping_interval):
+                w.setEnabled(p_live)
+            self.btn_sonar_net.setEnabled(bool(live and self.info.get("supports_network")))
+            has_trig = bool(live and self.info.get("external_trigger_present"))
+            for w in (self.trig_mode, self.btn_trig_apply):
+                w.setEnabled(has_trig)
+            self._trig_mode_changed()
+            if not on:
+                self.status_temp.setText("")
+                self._last_hw_shown = None
+                for lbl in (self.info_device, self.info_temp, self.info_speed, self.info_interval, self.info_trigger):
+                    lbl.setText("—")
+                    lbl.setStyleSheet("")
+                self.info_profile.setText("Off")
+            else:
+                fw = self.info.get("firmware")
+                fw_s = f" · FW {fw}" if fw else ""
+                self.info_device.setText(f"{self.info.get('model', '?')} · S/N {self.info.get('serial', '?')}{fw_s}")
+                if not p_live:
+                    self.info_temp.setText("N/A")
+                    self.info_trigger.setText("N/A")
+                elif not has_trig:
+                    self.info_trigger.setText("Not present")
+                else:
+                    self.info_trigger.setText("Off")
+                self._refresh_info_labels()
             self.playback.setVisible(bool(on and self.info and not self.info["live"]))
             self.act_export.setEnabled(bool(on and self.info and not self.info["live"]))
             if not on:
@@ -722,7 +981,9 @@ def build(service=None, settings=None):
 
         # --- connection ---
         def discover(self):
-            found = self._call(self.c.discover, 2.0)
+            hint = self.ip.text().strip()
+            hints = [hint] if hint else []
+            found = self._call(self.c.discover, 2.5, hints=hints)
             if found is None:
                 return
             self.found.setRowCount(0)
@@ -736,8 +997,12 @@ def build(service=None, settings=None):
                                        ip if family or str(port) == "1149" else f"{ip}:{port}")):
                     self.found.setItem(r, k, QtWidgets.QTableWidgetItem(str(v)))
                 self.found.item(r, 2).setData(QtCore.Qt.UserRole, (family, a.get("SystemType")))
-                if family:                                     # the beacon says whether another program has it
+                if a.get("Connected"):
+                    state = "connected"
+                elif family:                                   # the beacon says whether another program has it
                     state = "busy (another program)" if a.get("Busy") else "free"
+                elif a.get("Busy"):
+                    state = "busy (another program)"
                 else:
                     state = "unreachable" if a.get("ProbeError") else "free"
                 self.found.setItem(r, 3, QtWidgets.QTableWidgetItem(state))
@@ -757,6 +1022,86 @@ def build(service=None, settings=None):
             QtWidgets.QApplication.restoreOverrideCursor()
             self.statusBar().showMessage(msg, 10000)
             return msg
+
+        def apply_sonar_network(self, **kwargs):
+            """Applies new IPv4 settings to the connected P900/M900 sonar and updates the IP box."""
+            r = self._call(self.c.set_sonar_network, **kwargs)
+            if not r:
+                return None
+            net_cfg = r.get("network") or {}
+            if not net_cfg.get("dhcp_client") and net_cfg.get("ip"):
+                self.ip.setText(net_cfg["ip"])
+                self.settings.setValue("last_ip", net_cfg["ip"])
+            mode = "DHCP client" if net_cfg.get("dhcp_client") else f"{net_cfg.get('ip')}/{net_cfg.get('mask')}"
+            self.statusBar().showMessage(f"Sonar IP saved ({mode}) — power-cycle sonar (>= 10 s off) to apply", 15000)
+            return r
+
+        def revert_sonar_factory(self):
+            """Reverts the connected P900/M900 sonar to factory settings (192.168.1.45)."""
+            r = self._call(self.c.revert_factory)
+            if not r:
+                return None
+            self.ip.setText("192.168.1.45")
+            self.settings.setValue("last_ip", "192.168.1.45")
+            self.statusBar().showMessage("Sonar reverted to factory defaults (192.168.1.45) — power-cycle (>= 10 s off)", 15000)
+            return r
+
+        def configure_sonar_network(self):
+            if not self.info or not self.info.get("supports_network"):
+                return None
+            cur = self._call(self.c.sonar_network)
+            if cur is None:
+                return None
+            label = f"{self.info.get('model', 'sonar')} ({self.info.get('serial', '')})"
+            dlg = SonarNetworkDialog(self, cur, label)
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return None
+            if dlg.action == "factory":
+                ans = QtWidgets.QMessageBox.question(
+                    self, "Revert to factory settings",
+                    "Revert all sonar settings to factory defaults (IP 192.168.1.45)?\n\n"
+                    "The change takes effect after power-cycling the sonar (leave power off >= 10 s).",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
+                    QtWidgets.QMessageBox.Cancel,
+                )
+                if ans != QtWidgets.QMessageBox.Yes:
+                    return None
+                r = self.revert_sonar_factory()
+                if r:
+                    QtWidgets.QMessageBox.information(
+                        self, "opensonar",
+                        "Factory defaults committed (IP 192.168.1.45).\n\n"
+                        "Power-cycle the sonar (leave power off for at least 10 seconds, then wait ~45 s to boot).",
+                    )
+                return r
+            vals = dlg.values()
+            summary = ("DHCP client" if vals["dhcp_client"]
+                       else f"IP {vals['ip']}  /  mask {vals['mask']}"
+                            + (f"  /  gateway {vals['gateway']}" if vals["gateway"] else "")
+                            + f"  (DHCP server {'on' if vals['dhcp_server'] else 'off'})")
+            ans = QtWidgets.QMessageBox.question(
+                self, "Save sonar IP settings",
+                f"Write these network settings to the sonar?\n\n{summary}\n\n"
+                "Make sure you recorded the new IP. The change takes effect after power-cycling "
+                "the sonar (leave power off >= 10 s).",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
+                QtWidgets.QMessageBox.Cancel,
+            )
+            if ans != QtWidgets.QMessageBox.Yes:
+                return None
+            r = self.apply_sonar_network(**vals)
+            if r:
+                net_cfg = r.get("network") or vals
+                confirmed = ("DHCP client" if net_cfg.get("dhcp_client")
+                             else f"IP: {net_cfg.get('ip')}\nSubnet mask: {net_cfg.get('mask')}\n"
+                                  f"Gateway: {net_cfg.get('gateway') or '(none)'}\n"
+                                  f"DHCP server: {'enabled' if net_cfg.get('dhcp_server') else 'disabled'}")
+                QtWidgets.QMessageBox.information(
+                    self, "opensonar",
+                    f"Network settings saved and verified on the sonar:\n\n{confirmed}\n\n"
+                    "Power-cycle the sonar (leave power off for at least 10 seconds, then wait ~45 s to boot).",
+                )
+            return r
 
         def connect_selected(self):
             r = self.found.currentRow()
@@ -886,6 +1231,20 @@ def build(service=None, settings=None):
             if h.get("tvg") is not None:
                 self.tvg.setValue(float(h["tvg"]))
             self.tvg.setEnabled(bool(self.info["live"]) and h.get("tvg") is not None)   # not every sonar has TVG
+            if h.get("sound_speed") is not None:
+                c = int(round(float(h["sound_speed"])))
+                self.sound_speed.blockSignals(True)
+                self.sound_speed.setValue(max(500, min(2500, c)))
+                self.sound_speed.blockSignals(False)
+                self.fluid.blockSignals(True)
+                idx = self.fluid.findData(c)
+                self.fluid.setCurrentIndex(idx if idx >= 0 else 0)
+                self.fluid.blockSignals(False)
+            if h.get("ping_interval") is not None:
+                self.ping_interval.blockSignals(True)
+                self.ping_interval.setValue(max(0, int(h["ping_interval"])))
+                self.ping_interval.blockSignals(False)
+            self._refresh_info_labels()
             self.range_stop.setValue(min(hi, float(self.settings.value(f"range_stop/{h['model']}", hi))))
             self.range_slider.setValue(int(self.range_stop.value() * 10))
 
@@ -926,6 +1285,146 @@ def build(service=None, settings=None):
             spin = self.gain if name == "gain" else self.tvg
             self._call(getattr(self.c, name), self.ctl_head.currentData(), spin.value())
 
+        def _fluid_changed(self, *_):
+            preset = self.fluid.currentData()
+            if preset is not None:
+                self.sound_speed.blockSignals(True)
+                self.sound_speed.setValue(int(preset))
+                self.sound_speed.blockSignals(False)
+                self.apply_sound_speed()
+
+        def _refresh_info_labels(self):
+            if not self.info:
+                return
+            idx = self.ctl_head.currentData()
+            h = self.info["heads"][idx] if idx is not None and 0 <= idx < len(self.info["heads"]) else None
+            c = int(self.sound_speed.value()) if self.info.get("supports_status") else (
+                int(round(float(h["sound_speed"]))) if h and h.get("sound_speed") else None)
+            if c is not None:
+                tag = " (Saltwater)" if c == 1540 else (" (Freshwater)" if c == 1480 else "")
+                ov = int(self.replay_c.value())
+                ov_s = f" · override {ov} m/s" if ov >= 500 else ""
+                self.info_speed.setText(f"{c} m/s{tag}{ov_s}")
+            else:
+                self.info_speed.setText("—")
+            if self.info.get("supports_status"):
+                ms = int(self.ping_interval.value())
+                self.info_interval.setText("0 ms (auto)" if ms == 0 else f"{ms} ms ({1000.0 / ms:.1f} Hz)")
+            else:
+                self.info_interval.setText("—")
+
+        def apply_sound_speed(self):
+            if not (self.info and self.info["live"] and self.info.get("supports_status")):
+                return
+            c = int(self.sound_speed.value())
+            self.fluid.blockSignals(True)
+            idx = self.fluid.findData(c)
+            self.fluid.setCurrentIndex(idx if idx >= 0 else 0)
+            self.fluid.blockSignals(False)
+            if self._call(self.c.sound_speed, self.ctl_head.currentData(), c) is not None:
+                self._refresh_info_labels()
+
+        def apply_ping_interval(self):
+            if not (self.info and self.info["live"] and self.info.get("supports_status")):
+                return
+            if self._call(self.c.ping_interval, self.ctl_head.currentData(), int(self.ping_interval.value())) is not None:
+                self._refresh_info_labels()
+
+        def _trig_mode_changed(self, *_):
+            has_trig = bool(self.info and self.info.get("external_trigger_present"))
+            m = self.trig_mode.currentData()
+            self.trig_delay.setVisible(m == "input")
+            self.trig_event.setVisible(m == "output")
+            self.trig_delay.setEnabled(has_trig and m == "input")
+            self.trig_event.setEnabled(has_trig and m == "output")
+
+        def apply_trigger(self):
+            if not (self.info and self.info.get("external_trigger_present")):
+                return
+            m = self.trig_mode.currentData()
+            r = self._call(self.c.trigger, mode=m, delay_ms=int(self.trig_delay.value()),
+                           event=self.trig_event.currentData())
+            if r is not None:
+                if m == "input":
+                    self.info_trigger.setText(f"Input (delay {int(self.trig_delay.value())} ms)")
+                elif m == "output":
+                    self.info_trigger.setText(f"Output ({self.trig_event.currentData()})")
+                else:
+                    self.info_trigger.setText("Off")
+                self.statusBar().showMessage(f"Hardware trigger set: {m}", 4000)
+
+        def _image_opts(self):
+            opts = {}
+            pol = self.res_policy.currentData()
+            if pol and pol != "auto":
+                opts["res_policy"] = pol
+            c = int(self.replay_c.value())
+            if c >= 500:
+                opts["sound_speed"] = c
+            nt = float(self.noise_thr.value())
+            if nt > 0.0:
+                opts["noise_threshold"] = nt
+            ct = float(self.clip_thr.value())
+            if ct < 1.0:
+                opts["clipping_threshold"] = ct
+            return opts
+
+        def _image_kinds(self):
+            if self.local_images:
+                return False
+            return ["xy", "rtheta"] if self.profile_on.isChecked() else True
+
+        def _image_opts_changed(self, *_):
+            self._refresh_info_labels()
+            if self.info is not None and not self.local_images:
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, self.smooth.isChecked(), kinds=kinds, **self._image_opts())
+
+        def _profile_changed(self, *_):
+            if not self.profile_on.isChecked():
+                self.info_profile.setText("Off")
+                for v in self.views.values():
+                    v.clear_profile()
+            if self.info is not None and not self.local_images:
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, self.smooth.isChecked(), kinds=kinds, **self._image_opts())
+            if self.profile_on.isChecked():
+                for h, v in self.views.items():
+                    if v.last is not None:
+                        self._update_profile_overlay(h, v, v.last[2])
+
+        def _update_profile_overlay(self, h, v, m):
+            if not self.profile_on.isChecked():
+                v.clear_profile()
+                return
+            from .image import range_profile_from_rtheta
+            rp = None
+            rt = (m.images or {}).get("rtheta")
+            if rt is not None:
+                r_img, r_meta = rt
+                ranges = np.linspace(r_meta["range_first"], r_meta["range_last"], r_img.shape[0], dtype=np.float32)
+                angles = np.linspace(r_meta["angle_first"], r_meta["angle_last"], r_img.shape[1], dtype=np.float32)
+                rp = range_profile_from_rtheta(r_img, ranges, angles, threshold=int(self.profile_thr.value()),
+                                               start_range=float(self.profile_start.value()),
+                                               mode=self.profile_mode.currentData())
+            elif self.local_images and h in self._configs:
+                from .image import range_profile
+                rp = range_profile(self._configs[h][1], m.ping, threshold=int(self.profile_thr.value()),
+                                   start_range=float(self.profile_start.value()),
+                                   mode=self.profile_mode.currentData(), smooth=self.smooth.isChecked(),
+                                   **self._image_opts())
+            if rp is not None:
+                xs, ys = rp.to_xy(valid_only=False)
+                v.set_profile(xs, ys)
+                n_ok = int(rp.valid.sum())
+                if n_ok:
+                    i_min = int(np.nanargmin(rp.ranges))
+                    self.info_profile.setText(
+                        f"min {float(rp.ranges[i_min]):.2f} m @ {float(rp.bearings[i_min]):+.1f}° ({n_ok}/{rp.count})"
+                    )
+                else:
+                    self.info_profile.setText(f"no echo >= {rp.threshold}")
+
         def _ensure_sub(self):
             if self.sub is None:
                 self.sub = Subscriber(self.service.pub, serial=self.info["serial"])
@@ -938,7 +1437,12 @@ def build(service=None, settings=None):
                 return
             self._ensure_sub()
             speed = None if self.info["live"] else self.speed.currentData()
-            if self._call(self.c.start, heads, not self.local_images, self.smooth.isChecked(), speed) is None:
+            if not self.local_images:
+                opts = self._image_opts()
+                if opts:
+                    self._call(self.c.image, True, self.smooth.isChecked(),
+                               kinds=["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"], **opts)
+            if self._call(self.c.start, heads, self._image_kinds(), self.smooth.isChecked(), speed) is None:
                 self._close_sub()
                 return
             self._rate = []
@@ -1019,6 +1523,8 @@ def build(service=None, settings=None):
                     self._make_image(h, m)
                 if v is not None and m.image is not None:
                     v.show_ping(m, self.mappers[h])
+                    if self.profile_on.isChecked():
+                        self._update_profile_overlay(h, v, m)
             m = latest.get(self.ctl_head.currentData())
             if m is not None and self.info and self.info["live"]:
                 self._show_sonar_range(m.ping.range_start, m.ping.range_stop)
@@ -1050,7 +1556,8 @@ def build(service=None, settings=None):
                     self._call(self.c.image, True, self.smooth.isChecked())
                     return
                 self._configs[h] = (cid, config_from_dict(d[0]))
-            img, geo = render(self._configs[h][1], m.ping, "xy", self.smooth.isChecked(), crop=True)
+            img, geo = render(self._configs[h][1], m.ping, "xy", self.smooth.isChecked(), crop=True,
+                              **self._image_opts())
             m.image, m.meta["image"] = img, _lite("xy", geo)
 
         @staticmethod
@@ -1090,6 +1597,29 @@ def build(service=None, settings=None):
             else:
                 self.status_clock.setText(f"sonar clock {off:+.3f} s")
             self.status_link.setText(self.link_message(st.get("link")))
+            hw = st.get("hw_status")
+            if hw is not None and hw != getattr(self, "_last_hw_shown", None):
+                self._last_hw_shown = hw
+                temp = hw.get("temperature")
+                if temp is None:
+                    self.status_temp.setText("Temp N/A")
+                    self.status_temp.setStyleSheet("")
+                    self.info_temp.setText("N/A (no sensor)")
+                    self.info_temp.setStyleSheet("")
+                else:
+                    style = f"color: {theme.CORAL}; font-weight: bold" if temp >= 55.0 else ""
+                    self.status_temp.setText(f"Temp {temp:.1f} °C")
+                    self.status_temp.setStyleSheet(style)
+                    self.info_temp.setText(f"{temp:.1f} °C")
+                    self.info_temp.setStyleSheet(style)
+                tr = hw.get("trigger")
+                if tr is not None:
+                    if not tr.get("enabled"):
+                        self.info_trigger.setText("Off")
+                    elif tr.get("direction") == "output":
+                        self.info_trigger.setText(f"Output ({tr.get('output_event_name', tr.get('output_event'))})")
+                    else:
+                        self.info_trigger.setText(f"Input (delay {tr.get('delay_ms', 0)} ms)")
             pb = st.get("playback")
             if pb and pb["n_pings"]:
                 n = pb["n_pings"]
@@ -1320,7 +1850,8 @@ def build(service=None, settings=None):
 
         def _smooth_changed(self, on):
             if self.info is not None and not self.local_images:
-                self._call(self.c.image, True, bool(on))
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, bool(on), kinds=kinds, **self._image_opts())
 
         def _grid_changed(self, on):
             for v in self.views.values():

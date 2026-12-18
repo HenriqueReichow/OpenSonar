@@ -22,9 +22,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from opensonar.son import SonFile  # noqa: E402
 
 from opensonar.net import (DISCOVERY_GROUP, PORT, ECHO_REQ, ECHO_RES, SETTINGS_REQ,  # noqa: E402
-                         SETTINGS_UPDATE, DISCOVERY_REQ, DISCOVERY_RES, TIME_REQ, TIME_RES,
-                         STATUS_REQ, STATUS_RES, PING_REQ, PING_RES, message, xml_message,
-                         read_header, read_xml, udp_envelope, compress)
+                         SETTINGS_UPDATE, SETTINGS_COMMIT, DISCOVERY_REQ, DISCOVERY_RES, TIME_REQ, TIME_RES,
+                         STATUS_REQ, STATUS_RES, ENABLE_TRIGGER, DISABLE_TRIGGER, ENABLE_TRIGGER_OUTPUT,
+                         PING_REQ, PING_RES, MASK_NETWORK, COMMIT_SAVE, COMMIT_FACTORY,
+                         message, xml_message, read_header, read_xml, udp_envelope, compress)
 
 NAMES = {1: "EchoReq", 2: "EchoRes", 3: "SettingsReq", 4: "SettingsUpdate", 5: "DiscoveryReq",
          6: "DiscoveryRes", 7: "SettingsCommit", 8: "TimeReq", 9: "TimeRes", 0x10: "StatusReq",
@@ -53,7 +54,8 @@ def crop(ping, start, stop):
 
 
 class Emulator:
-    def __init__(self, path, compress_signal=False, verbose=False, clock_offset=0.0, omit=(), iq=False):
+    def __init__(self, path, compress_signal=False, verbose=False, clock_offset=0.0, omit=(), iq=False,
+                 temperature=24.5, external_trigger=True):
         self.son = SonFile(path)
         self.head = self.son.heads[0]
         self.compress = compress_signal
@@ -62,12 +64,18 @@ class Emulator:
         self.verbose = verbose
         self.clock_offset = clock_offset   # s added to the clock reported in TimeResponse
         self.omit = list(omit)               # "Elem" or "Elem@attribute" to remove from <Sonar> (tests)
+        self.temperature = temperature
+        self.external_trigger = bool(external_trigger)
+        self.trigger_state = dict(enabled=False, direction="input", delay_ms=0, output_event=0)
         self.next_ping = 0
         p0 = self.son.ping(0)
         # state the client can adjust
         self.settings = dict(WindowStart=p0.range_start, WindowStop=p0.range_stop,
                              Gain=self.head.gain, TVG=self.head.tvg_slope,
                              SoundSpeed=self.head.sound_speed, PingInterval=0)
+        self.network = dict(ip="192.168.1.45", mask="255.255.255.0", gateway="",
+                            dhcp_client=False, dhcp_server=True, multicast="", multicast_port=0)
+        self.committed = 0
         self.lock = threading.Lock()
 
     quiet = False   # tests
@@ -77,16 +85,29 @@ class Emulator:
             return
         print(time.strftime("%H:%M:%S"), *a, flush=True)
 
+    def _network_xml(self, parent):
+        with self.lock:
+            n = dict(self.network)
+        net_el = ET.SubElement(parent, "network")
+        ET.SubElement(net_el, "ipv4", addr=n["ip"], mask=n["mask"], gateway=n["gateway"])
+        ET.SubElement(net_el, "dhcpserver", enabled="true" if n["dhcp_server"] else "false")
+        ET.SubElement(net_el, "dhcpclient", enabled="true" if n["dhcp_client"] else "false")
+        if n["multicast"]:
+            ET.SubElement(net_el, "multicast", addr=n["multicast"], port=str(n["multicast_port"]))
+        return net_el
+
     # --- configuration XML (SettingsUpdate) ---
     def sonar_xml(self):
         c, b = self.head, self.head.raw
         attachments = []
-        sonar = ET.Element("Sonar", SerialNumber=str(self.son.serial or "0"), Mode="Normal")
+        sonar = ET.Element("Sonar", SerialNumber=str(self.son.serial or "0"), Mode="Normal",
+                           ExternalTriggerPresent="1" if self.external_trigger else "0")
         if self.son.sonar_type is not None:
             sonar.set("Type", str(self.son.sonar_type))
         if self.son.name:
             ET.SubElement(sonar, "Name").text = self.son.name
         ET.SubElement(sonar, "Revision", Firmware=str(self.son.firmware or 0), FPGA=str(self.son.fpga or 0))
+        self._network_xml(sonar)
         head = ET.SubElement(sonar, "Head", id="0", Enabled="1",
                              CenterFreq=str(c.center_freq), RxSampFreq=str(b["u32_a"]),
                              TxSampFreq=str(b["u32_b"]), ElementSpacing=repr(float(b["f_a"])),
@@ -135,6 +156,27 @@ class Emulator:
                     old = self.settings.get(k)
                     self.settings[k] = float(v) if "." in v or k in ("WindowStart", "WindowStop") else int(v)
                     self.log(f"setting {k}: {old} → {self.settings[k]}")
+        net_el = root.find("network")
+        if net_el is not None:
+            with self.lock:
+                ipv4 = net_el.find("ipv4")
+                if ipv4 is not None:
+                    for src, dst in (("addr", "ip"), ("mask", "mask"), ("gateway", "gateway")):
+                        if ipv4.get(src) is not None:
+                            self.network[dst] = ipv4.get(src)
+                ds = net_el.find("dhcpserver")
+                if ds is not None and ds.get("enabled") is not None:
+                    self.network["dhcp_server"] = ds.get("enabled").lower() in ("true", "1")
+                dc = net_el.find("dhcpclient")
+                if dc is not None and dc.get("enabled") is not None:
+                    self.network["dhcp_client"] = dc.get("enabled").lower() in ("true", "1")
+                    if self.network["dhcp_client"]:
+                        self.network["dhcp_server"] = False
+                mc = net_el.find("multicast")
+                if mc is not None:
+                    self.network["multicast"] = mc.get("addr") or ""
+                    self.network["multicast_port"] = int(mc.get("port") or 0)
+                self.log(f"network updated: {self.network}")
 
     # --- ping ---
     def ping_xml(self, head):
@@ -204,6 +246,10 @@ class Emulator:
             self.log(f"← {NAMES.get(kind, hex(kind))} id={ident} version={version} {len(body)} B")
         if kind == SETTINGS_REQ:
             mask, head = struct.unpack_from(">IB", body) if len(body) >= 5 else (0xFFFFFFFF, 0xFF)
+            if mask == MASK_NETWORK:
+                root = ET.Element("Sonar")
+                self._network_xml(root)
+                return xml_message(SETTINGS_UPDATE, root, (), ident)
             root, attachments = self.sonar_xml()
             self.log(f"SettingsRequest mask={mask:#x} head={head} → <Sonar> ({len(attachments)} attachments)")
             return xml_message(SETTINGS_UPDATE, root, attachments, ident)
@@ -212,6 +258,15 @@ class Emulator:
             if self.verbose:
                 self.log("  " + ET.tostring(root, encoding="unicode"))
             self.apply_settings(root)
+            return None
+        if kind == SETTINGS_COMMIT:
+            mode = struct.unpack_from(">I", body)[0] if len(body) >= 4 else COMMIT_SAVE
+            with self.lock:
+                if mode == COMMIT_FACTORY:
+                    self.network = dict(ip="192.168.1.45", mask="255.255.255.0", gateway="",
+                                        dhcp_client=False, dhcp_server=True, multicast="", multicast_port=0)
+                self.committed += 1
+            self.log(f"SettingsCommit mode={mode}")
             return None
         if kind == PING_REQ:
             head, flags, param = struct.unpack_from(">III", body)
@@ -223,7 +278,35 @@ class Emulator:
             now = time.time() + self.clock_offset
             return message(TIME_RES, body[:6] + struct.pack(">IH", int(now), int(now % 1 * 1000)), ident)
         if kind == STATUS_REQ:
-            return xml_message(STATUS_RES, ET.Element("Status", temp="20"), (), ident)
+            st = ET.Element("Status")
+            if self.temperature is not None:
+                ET.SubElement(st, "temp", internal=f"{float(self.temperature):.2f}")
+            if self.external_trigger:
+                with self.lock:
+                    ts = dict(self.trigger_state)
+                hw = ET.SubElement(st, "hw_trig", enabled="1" if ts["enabled"] else "0")
+                if ts["direction"] == "output":
+                    ET.SubElement(hw, "output", event=str(ts["output_event"]))
+                else:
+                    ET.SubElement(hw, "input", delay=str(ts["delay_ms"]))
+            return xml_message(STATUS_RES, st, (), ident)
+        if kind == ENABLE_TRIGGER:
+            delay = body[0] if body else 0
+            with self.lock:
+                self.trigger_state.update(enabled=True, direction="input", delay_ms=delay)
+            self.log(f"EnableTrigger input delay={delay} ms")
+            return None
+        if kind == DISABLE_TRIGGER:
+            with self.lock:
+                self.trigger_state["enabled"] = False
+            self.log("DisableTrigger")
+            return None
+        if kind == ENABLE_TRIGGER_OUTPUT:
+            ev = struct.unpack_from(">I", body)[0] if len(body) >= 4 else 0
+            with self.lock:
+                self.trigger_state.update(enabled=True, direction="output", output_event=ev)
+            self.log(f"EnableTriggerOutput event={ev}")
+            return None
         if kind == ECHO_REQ:
             return message(ECHO_RES, b"", ident)
         self.log(f"message ignored: {NAMES.get(kind, hex(kind))} ({len(body)} B)")
