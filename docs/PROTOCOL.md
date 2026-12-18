@@ -53,11 +53,13 @@ opensonar uses the TCP path for pings: it asks for one ping and reads the answer
 | 0x0004 | settings update | XML + attachments | both | real |
 | 0x0005 | discovery request | empty | C→S (multicast) | real |
 | 0x0006 | discovery response | XML | S→C | real |
-| 0x0007 | settings commit | u32 mode, text blob | C→S | open |
+| 0x0007 | settings commit | u32 mode (0 = save, 2 = factory reset), u32 text len (0) | C→S | real |
 | 0x0008 | time request | u32 s, u16 ms (client clock) | C→S | real |
 | 0x0009 | time response | the request echoed + u32 s, u16 ms (sonar clock) | S→C | real |
-| 0x0010 / 0x0011 | status request / response | empty / XML | C→S / S→C | open |
-| 0x0020 – 0x0022 | trigger control | small integers | C→S | open |
+| 0x0010 / 0x0011 | status request / response | empty / `<Status>` XML (`<temp internal="…"/>`, `<hw_trig>`) | C→S / S→C | real |
+| 0x0020 | enable external trigger (input) | u8 delay_ms (0..100) | C→S | real |
+| 0x0021 | disable external trigger | empty | C→S | real |
+| 0x0022 | enable external trigger output | u32 event (0=start_tx, 1=end_tx, 2=end_acq) | C→S | real |
 | 0x0030 | ping request | u32 head, u32 flags, u32 parameter | C→S | real |
 | 0x0031 | ping response | XML + attachments | S→C | real |
 
@@ -92,8 +94,8 @@ not answer. Range from 0 to 8 m on head 0:
 | range | `Head/Settings` | `WindowStart`, `WindowStop` (m) | real |
 | gain | `Head/Settings` | `Gain` | real |
 | TVG | `Head/Settings` | `TVG` | real |
-| sound speed | `Head/Settings` | `SoundSpeed` | open |
-| ping interval | `Head/Settings` | `PingInterval` | open |
+| sound speed | `Head/Settings` | `SoundSpeed` (m/s; saltwater=1540, freshwater=1480) | real |
+| ping interval | `Head/Settings` | `PingInterval` (ms; 0 = free-run) | real |
 
 The driver clamps the range to the head's `MinRange`…`MaxRange`. The configuration XML uses a
 lowercase `id` in `Head` and `Transducer`.
@@ -107,6 +109,17 @@ The client sends its clock in the time request. The answer echoes it and adds th
 difference (≈1 ms precision) is **subtracted** from the time of every ping. The real M900/2250 had its
 clock near 1970 (difference ≈ −1.79·10⁹ s); after the correction its pings carry the PC's UTC time
 (`SYNC.md`).
+
+### 4.5 Network configuration and factory reset
+Requesting `0x0003` with mask `0x20` (`MASK_NETWORK`) and head `0xFF` returns only `<Sonar><network>…</network></Sonar>`:
+```xml
+<message><Sonar><network>
+  <ipv4 addr="192.168.2.45" mask="255.255.255.0" gateway="" />
+  <dhcpserver enabled="false" />
+  <dhcpclient enabled="false" />
+</network></Sonar></message>
+```
+To change the sonar's IPv4 configuration, send `0x0004` (`SettingsUpdate`, ID 0) with `<Sonar><network>…</network></Sonar>` (for DHCP client mode, only `<dhcpclient enabled="true" />`), followed by `0x0007` (`SettingsCommit`, ID 0) with `mode = 0` and an empty text blob (`>II(0, 0)`). Sending `0x0007` with `mode = 2` (`>II(2, 0)`) reverts all user settings to factory defaults (`192.168.1.45`). Committed network changes take effect after power-cycling the sonar (leave power off ≥ 10 s).
 
 ## 5. Configuration XML (settings update)
 ```xml
@@ -187,6 +200,6 @@ extra samples, left over from the last group of 3.
 - The same sonar can answer on several interfaces; count it once.
 
 ## 9. Still open
-- The multicast ping path (§1), and the status, echo and trigger messages.
+- The multicast ping path (§1) and the echo message.
 - The role of the reserved header field.
 - Real I/Q signals: none of our recordings has a Q channel.

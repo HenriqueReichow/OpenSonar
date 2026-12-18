@@ -124,11 +124,16 @@ class Renderer:
     def __init__(self, configs):
         self.configs = list(configs)
 
-    def render(self, head, ping, smooth=True, kinds=("xy",), timeout=60.0):
-        from .frame import render
+    def render(self, head, ping, smooth=True, kinds=("xy",), timeout=60.0, image_opts=None):
+        from .frame import Frame, render
+        kw = dict(image_opts or {})
+        if not isinstance(ping, Frame) and len(kinds) > 1:
+            from .image import render_kinds
+            return [(k, img, _lite(k, geo))
+                    for k, img, geo in render_kinds(self.configs[head], ping, kinds, smooth, crop=True, **kw)]
         out = []
         for kind in kinds:
-            img, geo = render(self.configs[head], ping, kind, smooth, crop=True)
+            img, geo = render(self.configs[head], ping, kind, smooth, crop=True, **kw)
             out.append((kind, img, _lite(kind, geo)))
         return out
 
@@ -230,6 +235,11 @@ class Server:
         self.published, self.error, self.heads_on, self.image_kinds = 0, None, [], []
         self.config_ids = {}                      # head → id of its configuration (see `config`)
         self.smooth, self.speed = True, None
+        self.image_opts = {}                      # optional ImageGenerator overrides (res_policy, thresholds, sound_speed…)
+        self._last_pings = {}                     # head → most recent Ping/Frame (for range_profile queries)
+        self.hw_status = None                     # cached SonarStatus dict (temperature + hw_trig), polled in _acquire
+        self._poll_hw = False                     # True only if the sonar reports temperature
+        self._last_hw_t = 0.0
         self.record_started, self.events_path, self.marks = None, None, 0
         self._seq = 0                             # ping counter of the PUB socket, never reset
         self._pub_lock = threading.Lock()         # ZeroMQ sockets are not thread-safe
@@ -298,6 +308,16 @@ class Server:
                                     except Exception:
                                         pass
                     out.put((h, p))
+                # Refresh hardware temperature/status in-thread every 5 s (only on heads with a temp sensor;
+                # avoids lock contention with REP status polls and stalls on the GUI thread).
+                if self._poll_hw and (time.monotonic() - self._last_hw_t) >= 5.0:
+                    self._last_hw_t = time.monotonic()
+                    try:
+                        st_dict = self.sonar.sonar_status().to_dict()
+                        with self._lock:
+                            self.hw_status = st_dict
+                    except Exception:  # noqa: BLE001 — non-fatal telemetry read
+                        pass
         except Exception as e:  # noqa: BLE001 — reported through `status`
             with self._lock:
                 self.error = f"{type(e).__name__}: {e}"
@@ -343,12 +363,15 @@ class Server:
 
     def _send(self, h, p, render):
         """Publishes one ping (only one thread at a time: the publisher, or the command loop when stopped)."""
+        with self._lock:
+            self._last_pings[h] = p
+            img_opts = dict(self.image_opts)
         images = None
         if render:
             try:
                 if self.renderer is None:
                     self.renderer = Renderer([hd.config for hd in self.sonar.heads])
-                images = self.renderer.render(h, p, self.smooth, self.image_kinds)
+                images = self.renderer.render(h, p, self.smooth, self.image_kinds, image_opts=img_opts)
             except Exception as e:  # noqa: BLE001 — reported through `status`; the ping still goes out
                 with self._lock:
                     self.error = f"image: {type(e).__name__}: {e}"
@@ -395,12 +418,25 @@ class Server:
         self._acq = self._pubt = None
 
     # --- commands ---
-    def cmd_discover(self, timeout=2.0, probe=True):
-        """Discovery; with `probe`, connects briefly to each sonar to add Model, Serial and Heads."""
+    def cmd_discover(self, timeout=2.5, probe=True, hints=None, tcp_fallback=True):
+        """Discovery; with `probe`, connects briefly in parallel to add Model, Serial and Heads."""
+        from concurrent.futures import ThreadPoolExecutor
         from . import aris_net
+        from .net import PORT as BV_PORT, NetSonar, discover
         from .formats.aris import SYSTEM_TYPES
-        from .net import NetSonar, discover
         beacons = []
+        hint_list = list(hints or ())
+        cur_sonar = self.sonar if (self.sonar is not None and self.sonar.live and
+                                   getattr(self.sonar, "sonar_type", None) != "aris") else None
+        cur_host = cur_port = None
+        if cur_sonar is not None:
+            src = str(cur_sonar.source)
+            hint_list.append(src)
+            if src.count(":") == 1:
+                cur_host, p_str = src.rsplit(":", 1)
+                cur_port = int(p_str) if p_str.isdigit() else BV_PORT
+            else:
+                cur_host, cur_port = src, BV_PORT
 
         def listen():                                          # sonars of the .aris family announce themselves
             try:
@@ -409,20 +445,47 @@ class Server:
                 pass
         listener = threading.Thread(target=listen, daemon=True)
         listener.start()
-        found = discover(float(timeout))
-        for a in found if probe else ():
-            host = f"{a['Host']}:{a.get('Port', 1149)}"
-            current = self.sonar is not None and self.sonar.live and str(self.sonar.source) in (host, a["Host"])
+        found = discover(float(timeout), hints=hint_list, tcp_fallback=bool(tcp_fallback))
+        matched_current = False
+
+        def is_current(a):
+            if cur_sonar is None:
+                return False
+            ahost = a.get("Host", "")
+            aport = int(a.get("Port", BV_PORT))
+            return ahost == cur_host and aport == cur_port
+
+        to_probe = []
+        for a in found:
+            if is_current(a):
+                matched_current = True
+                a.update(Model=cur_sonar.model, Serial=self.serial,
+                         Heads=[h.model for h in cur_sonar.heads], Connected=True)
+            elif probe:
+                to_probe.append(a)
+
+        if cur_sonar is not None and not matched_current:
+            found.insert(0, {"Host": cur_host, "Port": str(cur_port), "UUID": "", "Via": "connected",
+                             "Model": cur_sonar.model, "Serial": self.serial,
+                             "Heads": [h.model for h in cur_sonar.heads], "Connected": True})
+
+        def probe_one(a):
+            host = f"{a['Host']}:{a.get('Port', BV_PORT)}"
             try:
-                if current:                                    # already connected: do not open a second link
-                    s = self.sonar
-                    a.update(Model=s.model, Serial=self.serial, Heads=[h.model for h in s.heads])
-                else:
-                    with NetSonar(host, timeout=3.0, sync_clock=False) as s:
-                        a.update(Model=s.name or (s.heads[0].model if s.heads else ""),
-                                 Serial=str(s.serial or ""), Heads=[h.model for h in s.heads])
+                with NetSonar(host, timeout=2.5, sync_clock=False) as s:
+                    a.update(Model=s.name or (s.heads[0].model if s.heads else ""),
+                             Serial=str(s.serial or ""), Heads=[h.model for h in s.heads])
             except (OpenSonarError, OSError) as e:
                 a["ProbeError"] = str(e)
+                if a.get("Via") == "udp":
+                    a["Busy"] = True
+
+        if to_probe:
+            with ThreadPoolExecutor(max_workers=min(len(to_probe), 8)) as pool:
+                list(pool.map(probe_one, to_probe))
+            # Drop TCP-only fallback hits that failed handshake (not actually a BlueView sonar)
+            found = [a for a in found if not (a.get("Via") == "tcp" and a.get("ProbeError"))]
+
         listener.join()
         for b in beacons:
             found.append({"Host": b["host"], "Port": aris_net.COMMAND_PORT, "Family": "aris",
@@ -436,6 +499,15 @@ class Server:
         self.serial = str(self.sonar.serial or "0")
         self.error = None
         self.config_ids = {h.index: head_info(h)["config_id"] for h in self.sonar.heads}
+        self.hw_status, self._poll_hw, self._last_hw_t = None, False, 0.0
+        if hasattr(self.sonar, "_net") and hasattr(self.sonar._net, "status"):
+            try:
+                st_dict = self.sonar.sonar_status().to_dict()
+                self.hw_status = st_dict
+                self._poll_hw = st_dict.get("temperature") is not None
+                self._last_hw_t = time.monotonic()
+            except Exception:  # noqa: BLE001 — non-fatal on connect
+                pass
         return self.cmd_heads()
 
     def cmd_disconnect(self):
@@ -451,6 +523,8 @@ class Server:
                     self.renderer.close()
                 self.sonar, self.serial, self.renderer = None, None, None
                 self.heads_on, self.config_ids, self.error, self.speed = [], {}, None, None
+                self._last_pings.clear()
+                self.hw_status, self._poll_hw, self._last_hw_t = None, False, 0.0
         return {}
 
     def _need_sonar(self):
@@ -462,9 +536,32 @@ class Server:
         s = self._need_sonar()
         return {"source": str(s.source), "live": s.live, "model": s.model, "serial": self.serial,
                 "firmware": getattr(s, "firmware", None), "sonar_type": getattr(s, "sonar_type", None),
+                "external_trigger_present": bool(getattr(s, "external_trigger_present", False)),
+                "supports_status": hasattr(s, "_net") and hasattr(s._net, "status"),
+                "supports_network": hasattr(s, "_net") and hasattr(s._net, "set_network_settings"),
                 "heads": [{"index": h.index, "model": h.model, "limits": list(h.limits),
                            "transducers": len(h.transducers), "gain": h.gain, "tvg": h.tvg,
+                           "sound_speed": h.sound_speed, "ping_interval": h.ping_interval,
                            "center_freq": h.center_freq, "n_pings": h.n_pings} for h in s.heads]}
+
+    def cmd_sonar_network(self):
+        """Reads the sonar's stored IPv4 configuration (<network>)."""
+        ns = self._need_sonar().network_settings()
+        return {"network": ns.to_dict()}
+
+    def cmd_set_sonar_network(self, ip=None, mask=None, gateway=None, dhcp_client=None,
+                              dhcp_server=None, multicast=None, multicast_port=None):
+        """Updates and commits the sonar's IPv4 configuration (takes effect after >= 10 s power cycle)."""
+        ns = self._need_sonar().set_network_settings(
+            ip=ip, mask=mask, gateway=gateway, dhcp_client=dhcp_client,
+            dhcp_server=dhcp_server, multicast=multicast, multicast_port=multicast_port,
+        )
+        return {"network": ns.to_dict(), "restart_required": True}
+
+    def cmd_revert_factory(self):
+        """Reverts all user settings on the sonar to factory defaults (IP 192.168.1.45 on next boot)."""
+        ns = self._need_sonar().revert_factory_settings()
+        return {"network": ns.to_dict() if ns is not None else None, "restart_required": True}
 
     def cmd_range(self, head=0, start=None, stop=None):
         h = self._need_sonar().head(int(head))
@@ -478,6 +575,63 @@ class Server:
     def cmd_tvg(self, head=0, value=None):
         self._need_sonar().head(int(head)).adjust_tvg(float(value))
         return {}
+
+    def cmd_sound_speed(self, head=0, value=None):
+        h = self._need_sonar().head(int(head))
+        if isinstance(value, str) and not value.strip().replace(".", "", 1).isdigit():
+            h.adjust_fluid_type(value)
+        else:
+            h.adjust_sound_speed(float(value))
+        return {"sound_speed": h.sound_speed}
+
+    def cmd_ping_interval(self, head=0, value=None):
+        h = self._need_sonar().head(int(head))
+        h.adjust_ping_interval(int(round(float(value))))
+        return {"ping_interval": h.ping_interval}
+
+    def cmd_sonar_status(self):
+        """Queries hardware temperature & trigger status via StatusRequest (0x0010)."""
+        st_dict = self._need_sonar().sonar_status().to_dict()
+        with self._lock:
+            self.hw_status = st_dict
+            self._last_hw_t = time.monotonic()
+        return {"status": st_dict}
+
+    def cmd_trigger(self, mode="disable", delay_ms=0, event="start_tx", force=False):
+        """Configures external hardware trigger: mode = 'disable', 'input', or 'output'."""
+        s = self._need_sonar()
+        m = str(mode).strip().lower()
+        if m in ("disable", "off", "none"):
+            s.disable_external_trigger(force=bool(force))
+            res = {"mode": "disable"}
+        elif m == "input":
+            d = s.enable_external_trigger(delay_ms=int(delay_ms), force=bool(force))
+            res = {"mode": "input", "delay_ms": d}
+        elif m == "output":
+            ev = s.enable_external_trigger_output(event=event, force=bool(force))
+            res = {"mode": "output", "event": ev}
+        else:
+            raise OpenSonarError(f"trigger mode must be disable, input, or output (got {mode!r})")
+        try:
+            st_dict = s.sonar_status().to_dict()
+            with self._lock:
+                self.hw_status = st_dict
+        except Exception:  # noqa: BLE001
+            pass
+        return res
+
+    def cmd_range_profile(self, head=0, threshold=1000, start_range=0.0, mode="max"):
+        """Extracts a 1D RangeProfile from the most recent ping on `head`."""
+        s = self._need_sonar()
+        h = s.head(int(head))
+        with self._lock:
+            p = self._last_pings.get(int(head))
+            opts = dict(self.image_opts)
+        if p is None:
+            raise OpenSonarError(f"no ping received yet on head {head}")
+        rp = h.range_profile(p, threshold=int(threshold), start_range=float(start_range),
+                             mode=str(mode), smooth=self.smooth, **opts)
+        return {"profile": rp.to_dict()}
 
     def cmd_start(self, heads=(0,), image=False, smooth=True, speed=None):
         s = self._need_sonar()
@@ -500,12 +654,29 @@ class Server:
         self._acq.start()
         return {"heads": heads}
 
-    def cmd_image(self, enabled=True, smooth=True, kinds=None):
-        """Turns the published images (kinds: xy and/or rtheta; default xy) and their 3x3 smoothing on/off,
-        also while running."""
+    def cmd_image(self, enabled=True, smooth=True, kinds=None, res_policy=None, range_resolution=None,
+                  xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
+        """Turns the published images (kinds: xy and/or rtheta; default xy), 3x3 smoothing, and
+        optional image generator overrides (res_policy, range_resolution, xy_size, thresholds,
+        sound_speed) on/off, also while running."""
         self.image_kinds = self._kinds(True if kinds is None else kinds) if enabled else []
         self.smooth = bool(smooth)
-        return {}
+        opts = {}
+        if res_policy is not None:
+            opts["res_policy"] = res_policy
+        if range_resolution is not None and float(range_resolution) > 0:
+            opts["range_resolution"] = float(range_resolution)
+        if xy_size is not None:
+            opts["xy_size"] = tuple(int(v) for v in xy_size)
+        if clipping_threshold is not None:
+            opts["clipping_threshold"] = float(clipping_threshold)
+        if noise_threshold is not None:
+            opts["noise_threshold"] = float(noise_threshold)
+        if sound_speed is not None and float(sound_speed) > 0:
+            opts["sound_speed"] = float(sound_speed)
+        with self._lock:
+            self.image_opts = opts
+        return {"image_opts": dict(opts)}
 
     def cmd_stop(self):
         self._stop_acquisition()
@@ -645,9 +816,16 @@ class Server:
             rec_snap = (self.recorded, self.marks, list(self.formats), self.record_started) if rec_path else None
             out = {"record": None, "playback": playback, "version": VERSION, "connected": self.sonar is not None,
                    "source": None if self.sonar is None else str(self.sonar.source), "serial": self.serial,
+                   "model": None if self.sonar is None else self.sonar.model,
+                   "firmware": None if self.sonar is None else getattr(self.sonar, "firmware", None),
+                   "supports_status": bool(self.sonar is not None and hasattr(self.sonar, "_net") and hasattr(self.sonar._net, "status")),
+                   "hw_status": self.hw_status,
+                   "external_trigger_present": bool(self.sonar is not None and getattr(self.sonar, "external_trigger_present", False)),
+                   "sound_speed": None if not (self.sonar and self.sonar.heads) else self.sonar.heads[0].sound_speed,
+                   "ping_interval": None if not (self.sonar and self.sonar.heads) else self.sonar.heads[0].ping_interval,
                    "running": self._running.is_set() or bool(self._pubt and self._pubt.is_alive()),
                    "heads": self.heads_on, "image": self.with_image, "images": self.image_kinds,
-                   "smooth": self.smooth, "speed": self.speed,
+                   "smooth": self.smooth, "speed": self.speed, "image_opts": dict(self.image_opts),
                    "clock_offset": None if self.sonar is None else float(getattr(self.sonar, "clock_offset", 0.0)),
                    "published": self.published, "recording": rec_path,
                    "recorded": self.recorded, "error": self.error,
