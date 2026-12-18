@@ -108,10 +108,10 @@ Build and publish for the Raspberry Pi 4/5 (arm64) and Pi 3 (arm/v7) from the re
 
 ```sh
 docker buildx build --platform linux/arm64,linux/arm/v7 -f blueos/Dockerfile \
-    -t <docker user>/blueos-opensonar:4.2.2 --push .
+    -t <docker user>/blueos-opensonar:4.3.0 --push .
 ```
 
-In BlueOS: **Extensions → Installed → +**, identifier `<docker user>/blueos-opensonar`, tag `4.2.2`, and
+In BlueOS: **Extensions → Installed → +**, identifier `<docker user>/blueos-opensonar`, tag `4.3.0`, and
 the permissions from the `permissions` label of the Dockerfile. Without BlueOS, the same image runs with
 `docker run -d --network host -v /srv/opensonar:/data <image>`.
 

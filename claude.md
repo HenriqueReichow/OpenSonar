@@ -5,7 +5,7 @@ Open software, on Linux, for imaging sonars, aimed at 3D reconstruction. Familie
 signal, beamformed here; `.son` read/write, live), `.aris` (lens; read/write, live), `.ddf` (lens;
 read), `.oculus` and `.glf` (beamformed; read). Every family ends up in the common `Frame`; render, record, share the pings (service, GUI, ROS 2).
 
-## Status (v4.2.2) — see docs/STATUS.md
+## Status (v4.3.0) — see docs/STATUS.md
 - `.son` reader/writer, R-Theta and XY images, native network driver, emulator, API, ZeroMQ service,
   GUI, recording/export in several formats, corrected UTC, .deb/AppImage, ROS 2.
 - Common `Frame` layer; `.aris` reader/writer, live driver (only client, keepalive, reconnection, busy
