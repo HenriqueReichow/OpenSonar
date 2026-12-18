@@ -65,18 +65,44 @@ def to_rtheta(frame):
                                        ranges=frame.ranges[::-1], angles=frame.beam_angles)
 
 
-def render(config, ping, kind="xy", smooth=True, crop=False):
-    """(image, geometry) of a raw-signal ping (with its head configuration) or of a Frame (config unused;
-    smooth and crop do not apply)."""
+def render(config, ping, kind="xy", smooth=True, crop=False, *, res_policy=None, range_resolution=None,
+           xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
+    """(image, geometry) of a raw-signal ping (with its head configuration) or of a Frame."""
     if isinstance(ping, Frame):
         if kind not in ("xy", "rtheta"):
             raise ValueError(f"unknown image kind: {kind!r}")
-        return to_xy(ping) if kind == "xy" else to_rtheta(ping)
+        fr = ping
+        if sound_speed is not None and float(sound_speed) > 0 and fr.sound_speed > 0:
+            scale = float(sound_speed) / float(fr.sound_speed)
+            fr = Frame(fr.number, fr.timestamp, fr.intensity, fr.ranges * scale, fr.beam_angles,
+                       float(sound_speed), fr.vertical_fov, fr.raw_header)
+        if kind == "rtheta":
+            return to_rtheta(fr)
+        res = range_resolution
+        if res is None and xy_size is not None:
+            req_w, req_h = int(xy_size[0] or 0), int(xy_size[1] or 0)
+            if req_w > 0 or req_h > 0:
+                r_max = float(fr.ranges[-1])
+                span_y = max(r_max - min(0.0, r_max * float(np.cos(fr.beam_angles[0])),
+                                         r_max * float(np.cos(fr.beam_angles[-1]))), 1e-6)
+                span_x = max(r_max * (max(float(np.sin(fr.beam_angles[-1])), 0.0) -
+                                      min(float(np.sin(fr.beam_angles[0])), 0.0)), 1e-6)
+                if req_w > 0 and req_h > 0:
+                    res = max(span_x / req_w, span_y / req_h)
+                elif req_h > 0:
+                    res = span_y / req_h
+                else:
+                    res = span_x / req_w
+        return to_xy(fr, resolution=res)
     from . import image
     if kind == "xy":
-        return image.xy(config, ping, smooth, crop)
+        return image.xy(config, ping, smooth, crop, res_policy=res_policy, range_resolution=range_resolution,
+                        xy_size=xy_size, clipping_threshold=clipping_threshold, noise_threshold=noise_threshold,
+                        sound_speed=sound_speed)
     if kind == "rtheta":
-        return image.rtheta(config, ping, smooth)
+        return image.rtheta(config, ping, smooth, res_policy=res_policy, range_resolution=range_resolution,
+                            clipping_threshold=clipping_threshold, noise_threshold=noise_threshold,
+                            sound_speed=sound_speed)
     raise ValueError(f"unknown image kind: {kind!r}")
 
 

@@ -4,6 +4,7 @@ opensonar export FILE.son|.aris|.ddf|.oculus|.glf DIR/ [--format png|tiff|npz] [
 opensonar live IP|FILE.son [--head N] [--range [START] STOP] [--gain G] [--tvg T] [--npz DIR] [--record FILE.son] [--pings N]
 opensonar record IP|FILE OUT [--head N ...] [--range [START] STOP] [--split MIN] [--duration S] [--pings N]
 opensonar discover
+opensonar ip IP[:PORT] [--set NEW_IP] [--mask MASK] [--gateway GW] [--dhcp] [--dhcp-server on|off] [--factory-reset]
 opensonar server | gui [--host IP] | web | ctl ...   (docs/SERVER.md, docs/EMBEDDED.md)
 """
 import argparse
@@ -63,7 +64,7 @@ def _banner(s, out):
 
 
 def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=None, window=True,
-         record=None, out=print):
+         record=None, out=print, sound_speed=None, ping_interval=None):
     """Opens the source (sonar on the network or .son), applies the settings and shows/records the XY fan.
 
     With a window: acquisition, recording and NPZ in a separate process (opensonar.process); the window
@@ -101,6 +102,10 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
             h.adjust_gain(gain)
         if tvg is not None:
             h.adjust_tvg(tvg)
+        if sound_speed is not None:
+            h.adjust_sound_speed(sound_speed)
+        if ping_interval is not None:
+            h.adjust_ping_interval(ping_interval)
         if npz:
             os.makedirs(npz, exist_ok=True)
         writer, rec_path = raw_writer(record, s) if record else (None, None)
@@ -127,7 +132,7 @@ def live(source, head=0, range_=None, gain=None, tvg=None, npz=None, n_pings=Non
 
 
 def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split=None, duration=None,
-            n_pings=None, aris=False, system_type=None, out=print):
+            n_pings=None, aris=False, system_type=None, out=print, sound_speed=None, ping_interval=None):
     """Headless recording: connects, pings `heads` in turn and writes every ping to `out_base`.son (or .aris),
     starting a new numbered file every `split` minutes. Stops on Ctrl+C, SIGTERM, `duration` s or `n_pings`.
     Returns the list of files written."""
@@ -161,6 +166,10 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
                 h.adjust_gain(gain)
             if tvg is not None:
                 h.adjust_tvg(tvg)
+            if sound_speed is not None:
+                h.adjust_sound_speed(sound_speed)
+            if ping_interval is not None:
+                h.adjust_ping_interval(ping_interval)
         streaming = hasattr(s, "link_status")
         if streaming:
             s.drop_queued()
@@ -207,10 +216,51 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
 
 
 CTL_USAGE = """commands:
-  status | heads | discover [TIMEOUT] | connect [IP|FILE.son] | disconnect
+  status | sonar_status | sonar_network | heads | discover [TIMEOUT] | connect [IP|FILE.son] | disconnect
   range HEAD [START] STOP | gain HEAD G | tvg HEAD T
+  sound_speed HEAD MPS|saltwater|freshwater | ping_interval HEAD MS
+  trigger disable | trigger input [DELAY_MS] | trigger output [start_tx|end_tx|end_acq]
+  range_profile [HEAD] [THRESHOLD] [START_RANGE] [max|first]
   start [HEAD ...] [image] | stop | record FILE.son | stop_record | mark [TEXT ...]
   seek PING | step [DELTA] (files) | quit"""
+
+
+def sonar_ip(source, *, ip=None, mask=None, gateway=None, dhcp=False, dhcp_server=None,
+             multicast=None, factory_reset=False, out=print):
+    """Reads or updates a P900/M900 sonar's stored IPv4 configuration (takes effect after >= 10 s power cycle)."""
+    from .net import NetSonar
+    if factory_reset and any(v is not None for v in (ip, mask, gateway, dhcp_server, multicast)) or (factory_reset and dhcp):
+        raise ValueError("--factory-reset cannot be combined with other IP options")
+    if dhcp and ip is not None:
+        raise ValueError("--dhcp cannot be combined with --set")
+    with NetSonar(source, sync_clock=False) as s:
+        if factory_reset:
+            ns = s.revert_factory_settings()
+            out("reverted to factory defaults (192.168.1.45)")
+            if ns is not None:
+                out(f"  ip={ns.ip} mask={ns.mask} gateway={ns.gateway!r} "
+                    f"dhcp_client={ns.dhcp_client} dhcp_server={ns.dhcp_server}")
+            out("power-cycle the sonar (leave power off for >= 10 s) to apply")
+            return ns
+        changing = dhcp or any(v is not None for v in (ip, mask, gateway, dhcp_server, multicast))
+        if not changing:
+            ns = s.network_settings()
+            mode = "DHCP client" if ns.dhcp_client else "static"
+            out(f"{s.name or 'sonar'} (serial {s.serial}) network: {mode}")
+            out(f"  ip={ns.ip}  mask={ns.mask}  gateway={ns.gateway or '-'}")
+            out(f"  dhcp_server={'on' if ns.dhcp_server else 'off'}"
+                + (f"  multicast={ns.multicast}" if ns.multicast else ""))
+            return ns
+        ns = s.set_network_settings(
+            ip=ip, mask=mask, gateway=gateway,
+            dhcp_client=True if dhcp else (False if ip is not None else None),
+            dhcp_server=dhcp_server, multicast=multicast,
+        )
+        mode = "DHCP client" if ns.dhcp_client else "static"
+        out(f"saved to sonar ({mode}): ip={ns.ip}  mask={ns.mask}  gateway={ns.gateway or '-'}  "
+            f"dhcp_server={'on' if ns.dhcp_server else 'off'}")
+        out("power-cycle the sonar (leave power off for >= 10 s) to apply")
+        return ns
 
 
 def _is_local_addr(address):
@@ -234,6 +284,31 @@ def ctl(address, words, out=print):
         args = {"head": int(num[0]), "start": num[1] if len(num) == 3 else None, "stop": num[-1]}
     elif cmd in ("gain", "tvg") and len(num) == 2:
         args = {"head": int(num[0]), "value": num[1]}
+    elif cmd == "sound_speed" and len(a) == 2:
+        val = a[1]
+        args = {"head": int(a[0]), "value": float(val) if val.replace(".", "", 1).isdigit() else val}
+    elif cmd == "ping_interval" and len(a) == 2:
+        args = {"head": int(a[0]), "value": int(a[1])}
+    elif cmd == "trigger" and 1 <= len(a) <= 2:
+        mode = a[0].lower()
+        if mode in ("disable", "off", "none") and len(a) == 1:
+            args = {"mode": "disable"}
+        elif mode == "input":
+            args = {"mode": "input", "delay_ms": int(a[1]) if len(a) == 2 else 0}
+        elif mode == "output":
+            args = {"mode": "output", "event": a[1] if len(a) == 2 else "start_tx"}
+        else:
+            raise ValueError(f"bad trigger command: {' '.join(words)}\n" + CTL_USAGE)
+    elif cmd == "range_profile" and len(a) <= 4:
+        args = {}
+        if len(a) >= 1:
+            args["head"] = int(a[0])
+        if len(a) >= 2:
+            args["threshold"] = int(a[1])
+        if len(a) >= 3:
+            args["start_range"] = float(a[2])
+        if len(a) >= 4:
+            args["mode"] = a[3]
     elif cmd == "start":
         args = {"heads": [int(x) for x in num] or [0], "image": "image" in a}
     elif cmd == "record" and len(a) == 1:
@@ -248,7 +323,7 @@ def ctl(address, words, out=print):
         args = {"index": int(a[0])}
     elif cmd == "step" and len(a) <= 1:
         args = {"delta": int(a[0]) if a else 1}
-    elif cmd in ("status", "heads", "disconnect", "stop", "stop_record", "quit") and not a:
+    elif cmd in ("status", "sonar_status", "sonar_network", "heads", "disconnect", "stop", "stop_record", "quit") and not a:
         args = {}
     else:
         raise ValueError(f"bad command: {' '.join(words)}\n" + CTL_USAGE)
@@ -278,6 +353,8 @@ def main(argv=None):
                     help="stop range, or start and stop, in metres")
     lv.add_argument("--gain", type=float, help="gain")
     lv.add_argument("--tvg", type=float, help="TVG")
+    lv.add_argument("--sound-speed", type=float, help="sound speed in water (m/s)")
+    lv.add_argument("--ping-interval", type=int, help="ping interval in ms (0 = free-run)")
     lv.add_argument("--npz", metavar="DIR", help="write one .npz per ping (XY image + metadata)")
     lv.add_argument("--record", metavar="FILE.son", help="record every ping in a .son (rev 14)")
     lv.add_argument("--pings", type=int, help="stop after N pings (default: until closed/Ctrl+C)")
@@ -289,13 +366,28 @@ def main(argv=None):
     rc.add_argument("--range", type=float, nargs="+", metavar="M", help="stop range, or start and stop, in metres")
     rc.add_argument("--gain", type=float, help="gain")
     rc.add_argument("--tvg", type=float, help="TVG")
+    rc.add_argument("--sound-speed", type=float, help="sound speed in water (m/s)")
+    rc.add_argument("--ping-interval", type=int, help="ping interval in ms (0 = free-run)")
     rc.add_argument("--split", type=float, metavar="MIN", help="start a new numbered file every MIN minutes")
     rc.add_argument("--duration", type=float, metavar="S", help="stop after S seconds")
     rc.add_argument("--pings", type=int, help="stop after N pings")
     rc.add_argument("--aris", action="store_true", help="the sonar is of the .aris family")
     rc.add_argument("--system-type", type=int, help=".aris family: system type, when no beacon is heard")
-    ds = sub.add_parser("discover", help="look for sonars on the network (multicast 224.192.45.34)")
-    ds.add_argument("--timeout", type=float, default=2.0, help="seconds to wait (default: 2)")
+    ds = sub.add_parser("discover", help="look for sonars on the network (multicast, broadcast, ARP OUI, TCP fallback)")
+    ds.add_argument("--timeout", type=float, default=2.5, help="seconds to wait (default: 2.5)")
+    ds.add_argument("--hint", action="append", metavar="IP", help="extra sonar IP (or ip:port) to probe directly")
+    ds.add_argument("--no-tcp-fallback", action="store_true", help="skip TCP port-1149 fallback probing")
+    ip_cmd = sub.add_parser("ip", help="read or change a P900/M900 sonar's IPv4 settings (applies after power cycle)")
+    ip_cmd.add_argument("source", help="current sonar IP (or ip:port)")
+    ip_cmd.add_argument("--set", dest="new_ip", metavar="IP", help="new static IPv4 address (e.g. 192.168.2.45)")
+    ip_cmd.add_argument("--mask", metavar="MASK", help="IPv4 subnet mask (default: keep current, e.g. 255.255.255.0)")
+    ip_cmd.add_argument("--gateway", metavar="GW", help="IPv4 gateway (use '' to clear)")
+    ip_cmd.add_argument("--dhcp", action="store_true", help="switch sonar to DHCP client mode")
+    ip_cmd.add_argument("--dhcp-server", choices=("on", "off"),
+                        help="enable/disable the sonar's built-in DHCP server (use 'off' on shared ROV/BlueOS networks)")
+    ip_cmd.add_argument("--multicast", metavar="IP", help="IPv4 multicast address (use '' to clear)")
+    ip_cmd.add_argument("--factory-reset", action="store_true",
+                        help="revert all sonar user settings to factory defaults (192.168.1.45)")
     sv = sub.add_parser("server", help="service: owns the sonar, records, publishes pings over ZeroMQ (docs/SERVER.md)")
     sv.add_argument("source", nargs="?", help="connect right away to this IP (ip:port) or .son; default: wait for `connect`")
     sv.add_argument("--bind", default="127.0.0.1", help="interface to listen on (default: 127.0.0.1; 0.0.0.0 = all)")
@@ -347,13 +439,20 @@ def main(argv=None):
             if args.range and len(args.range) > 2:
                 ap.error("--range takes 1 or 2 values")
             record(args.source, args.out, args.head or [0], args.range, args.gain, args.tvg, args.split,
-                   args.duration, args.pings, args.aris, args.system_type)
+                   args.duration, args.pings, args.aris, args.system_type,
+                   sound_speed=args.sound_speed, ping_interval=args.ping_interval)
+        elif args.command == "ip":
+            ds_val = None if args.dhcp_server is None else (args.dhcp_server == "on")
+            sonar_ip(args.source, ip=args.new_ip, mask=args.mask, gateway=args.gateway,
+                     dhcp=args.dhcp, dhcp_server=ds_val, multicast=args.multicast,
+                     factory_reset=args.factory_reset)
         elif args.command == "discover":
             from .net import discover
-            found = discover(args.timeout)
+            found = discover(args.timeout, hints=args.hint or (), tcp_fallback=not args.no_tcp_fallback)
             for a in found:
+                via = f"  [{a['Via']}]" if a.get("Via") else ""
                 print(f"{a.get('Host')}:{a.get('Port')}  UUID={a.get('UUID', '')}  "
-                      f"multicast={a.get('MulticastIP', '')}:{a.get('MulticastPort', '')}")
+                      f"multicast={a.get('MulticastIP', '')}:{a.get('MulticastPort', '')}{via}")
             if not found:
                 print("no sonar answered")
                 return 1
@@ -361,7 +460,8 @@ def main(argv=None):
             if args.range and len(args.range) > 2:
                 ap.error("--range takes 1 or 2 values")
             live(args.source, args.head, args.range, args.gain, args.tvg, args.npz, args.pings,
-                 not args.no_window, args.record)
+                 not args.no_window, args.record,
+                 sound_speed=args.sound_speed, ping_interval=args.ping_interval)
     except KeyboardInterrupt:
         return 130
     except (OpenSonarError, OSError, ValueError) as e:
