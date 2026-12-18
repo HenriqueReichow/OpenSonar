@@ -1565,7 +1565,7 @@ def build(service=None, settings=None):
             """Warning for a sonar that streams frames: none after connecting, or a lost connection."""
             if not link:
                 return ""
-            if not link["frames"] and link["connected_for"] >= NO_FRAMES_AFTER:
+            if link.get("streams", True) and not link["frames"] and link["connected_for"] >= NO_FRAMES_AFTER:
                 return NO_FRAMES
             return link.get("warning") or ""
 

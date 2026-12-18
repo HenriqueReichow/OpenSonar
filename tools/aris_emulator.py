@@ -21,7 +21,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 from opensonar.formats import aris  # noqa: E402
 from opensonar.aris_net import (ACOUSTIC_FIELDS, BEACON_PORT, COMMAND_PORT, PING,  # noqa: E402
-                                SET_ACOUSTICS, SET_FRAMESTREAM_RECEIVER, decode, encode)
+                                SET_ACOUSTICS, SET_FRAMESTREAM_RECEIVER, SET_SALINITY, decode, encode)
 
 PART_SIZE = 1400                             # samples per frame part (fits a 1500-byte datagram)
 
@@ -33,7 +33,7 @@ class Emulator:
         self.system_type, self.serial = h["system_type"], h["serial"]
         self.verbose, self.silence, self.frame_rate = verbose, silence, frame_rate
         self.send_frames = send_frames       # False: accepts everything but never streams (refused settings)
-        self.settings, self.commands = {}, []
+        self.settings, self.commands, self.salinity = {}, [], None
         self.receiver = None
         self.tcp_port = None
         self.sent = self.clients = self.refused = 0
@@ -127,6 +127,8 @@ class Emulator:
                 if num in f:
                     self.settings[name] = struct.unpack("<f", f[num])[0] if k == "f" else f[num]
             self.log("acoustics", self.settings)
+        elif kind == SET_SALINITY:
+            self.salinity = decode(msg.get(6, b"")).get(1, 0)
         elif kind != PING:
             self.log("command", kind)
 

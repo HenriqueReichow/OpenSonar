@@ -82,6 +82,11 @@ In the window: space pauses, ↑/↓ change the range (±20 %), `c` colours, `l`
 - `error: cannot connect to the sonar at …`: network, PoE, or the sonar is still booting.
 - `expected <Sonar>` or `head N without <Pulse>`: keep the capture and the message.
 - Noise only: face out of the water, no target in range, or low gain.
+- `connection to the sonar lost …; reconnecting` in the status bar: the cable, the sonar's power or the
+  sonar rebooting. The service keeps trying once a second, applies the range, gain, TVG, sound speed and
+  ping interval again when it is back, and keeps recording into the same file (with a gap). Test it on
+  the day: unplug the sonar's cable for ~5 s while recording. A cable cut without a reset of the TCP
+  link is noticed after the 10 s request timeout.
 
 ## `.aris` sonar — checklist for the first real test
 The driver was only run against `tools/aris_emulator.py` (`docs/ARIS_LIVE.md`). On the first real sonar:

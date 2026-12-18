@@ -42,7 +42,7 @@ Live options: `timeout` (s per request, default 10), `sync_clock` (default `True
 | `heads`, `head(i)` | list of `Head`; `head(i)` checks the index | same |
 | `clock_offset` | 0 | sonar clock − local clock (s), already removed from the ping times |
 | `close()`, `with` | — | closes the TCP connection |
-| `warning`, `link_status()`, `drop_queued()` | — | `.aris` family only: last connection notice (e.g. reconnected), `{frames, since_last_frame, reconnects, connected_for, warning, frame_port}`, and forgetting the frames that arrived while nobody read |
+| `warning`, `link_status()`, `drop_queued()` | — | live sonars: last connection notice (e.g. reconnected), `{frames, since_last_frame, reconnects, connected_for, warning}` (`.aris` also `frame_port`; P900/M900 `streams: false`, its pings only come when asked for), and forgetting the frames that arrived while nobody read (nothing to forget on a P900/M900) |
 
 ## `Head`
 
@@ -53,7 +53,7 @@ Live options: `timeout` (s per request, default 10), `sync_clock` (default `True
 | `gain`, `tvg` | current values |
 | `config` | the configuration in the reader format (`opensonar.son.HeadConfig`), used by the image generator |
 | `n_pings` | number of pings in the file; `None` when live |
-| `ping(i=None, timeout=None)` | file: ping `i`, or the next one in sequence; live: a new ping. `timeout` (live `.aris` family, which streams frames): s to wait, then `NoPing` |
+| `ping(i=None, timeout=None)` | file: ping `i`, or the next one in sequence; live: a new ping. `timeout` (live `.aris` family, which streams frames): s to wait, then `NoPing`. Live, while the connection is down, `NoPing` too: the driver reconnects (at most once a second) and applies the settings again, so ask again |
 | `pings(start=None, n=None)` | iterator; stops at the end of a file, endless when live |
 | `stream(real_time=False, on_ping=None, on_demand=None)` | `Stream`: fetches pings in a thread and keeps only the latest; `on_ping(p)` sees all of them; on demand (default without `on_ping`) only requests the next one after the read |
 | `adjust_range(start, stop)` | live; the values are clamped to `limits`. On a file → `ApiError` |

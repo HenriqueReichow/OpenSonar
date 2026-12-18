@@ -57,7 +57,10 @@
   sound speed / water type, ping interval, external trigger, temperature status, range profile, image
   options, discovery that also finds sonars on other subnets (`SONAR_SETTINGS.md`). Checked by the
   author on a real P900-130; images unchanged when the options are not used.
-- **Tests**: 175 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
+- **Reconnection (2026-12-18)**: a live P900/M900 that drops reconnects by itself (settings applied again,
+  recording into the same file); `.aris` salinity (fresh/brackish/salt) settable; `.aris` refuses the
+  P900/M900-only network settings with a clear error (`tests/test_reconnect.py`).
+- **Tests**: 178 + 2 skipped (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests` when ROS 2 is sourced).
 
 ## Real sonar (M900/2250-130, 2026-10-13/14)
 Discovery, connection (6 heads), range/gain/TVG, recording at the full rate (~19 pings/s with two

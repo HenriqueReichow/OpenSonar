@@ -79,6 +79,10 @@ ROS 2 and any other program read the frames through the service.
   sequence again (frame receiver, date/time, the acoustic settings in use, salinity, focus). The service
   `status` reports it in `warning` and in `link` (frames received, seconds since the last frame,
   reconnections).
+- Salinity: fresh water (0 ppt) at connection; `head.adjust_fluid_type("freshwater" | "brackish" |
+  "saltwater")` (0/15/35 ppt, the only values the sonar takes) changes it, also kept across reconnections.
+  The sonar works out the sound speed from it and its temperature and puts it in every frame header, so
+  `adjust_sound_speed` is refused.
 - Before connecting, the driver listens to the beacon for up to 1.5 s; if it says the sonar is busy
   (another program is connected), the connection is refused with a message saying so
   (`check_busy=False` skips it).
