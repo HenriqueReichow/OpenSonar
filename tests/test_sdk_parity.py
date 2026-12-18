@@ -361,24 +361,29 @@ def test_gui_controls_and_profile_overlay(qtbot):
         assert w.sound_speed.isEnabled()
         assert w.ping_interval.isEnabled()
         assert w.btn_trig_apply.isEnabled()
-        # Temperature polling in status bar
+        # Temperature & Sonar Info panel telemetry
         w._last_hw_poll = 0.0
         w.refresh_status()
         assert "36.0" in w.status_temp.text()
+        assert "36.0" in w.info_temp.text()
+        assert "2058" in w.info_device.text() and "6262" in w.info_device.text()
         # Live controls
         w.fluid.setCurrentIndex(w.fluid.findData(1480))
         assert w.sound_speed.value() == 1480
+        assert "1480 m/s" in w.info_speed.text()
         w.ping_interval.setValue(200)
         w.apply_ping_interval()
+        assert "200 ms" in w.info_interval.text()
         w.trig_mode.setCurrentIndex(w.trig_mode.findData("input"))
         w.trig_delay.setValue(10)
         w.apply_trigger()
         assert w.c.sonar_status()["trigger"]["delay_ms"] == 10
+        assert "Input (delay 10 ms)" in w.info_trigger.text()
         # Imaging options + range profile overlay
         w.res_policy.setCurrentIndex(w.res_policy.findData("medium"))
         w.profile_on.setChecked(True)
         w.btn_start.click()
-        qtbot.waitUntil(lambda: w.views[0].last is not None, timeout=8000)
+        qtbot.waitUntil(lambda: w.views[0].last is not None and w.info_profile.text() != "Off", timeout=8000)
         w.btn_stop.click()
         w.close()
     finally:

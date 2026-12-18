@@ -717,6 +717,12 @@ class Server:
             rec_snap = (self.recorded, self.marks, list(self.formats), self.record_started) if rec_path else None
             out = {"record": None, "playback": playback, "version": VERSION, "connected": self.sonar is not None,
                    "source": None if self.sonar is None else str(self.sonar.source), "serial": self.serial,
+                   "model": None if self.sonar is None else self.sonar.model,
+                   "firmware": None if self.sonar is None else getattr(self.sonar, "firmware", None),
+                   "supports_status": bool(self.sonar is not None and hasattr(self.sonar, "_net") and hasattr(self.sonar._net, "status")),
+                   "external_trigger_present": bool(self.sonar is not None and getattr(self.sonar, "external_trigger_present", False)),
+                   "sound_speed": None if not (self.sonar and self.sonar.heads) else self.sonar.heads[0].sound_speed,
+                   "ping_interval": None if not (self.sonar and self.sonar.heads) else self.sonar.heads[0].ping_interval,
                    "running": self._running.is_set() or bool(self._pubt and self._pubt.is_alive()),
                    "heads": self.heads_on, "image": self.with_image, "images": self.image_kinds,
                    "smooth": self.smooth, "speed": self.speed, "image_opts": dict(self.image_opts),

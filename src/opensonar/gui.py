@@ -475,6 +475,24 @@ def build(service=None, settings=None):
             lay.addWidget(self.heads)
             col.addWidget(g)
 
+            # sonar info / live telemetry
+            g = W.QGroupBox("Sonar Info")
+            form = W.QFormLayout(g)
+            self.info_device = W.QLabel("—")
+            self.info_device.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            self.info_temp = W.QLabel("—")
+            self.info_speed = W.QLabel("—")
+            self.info_interval = W.QLabel("—")
+            self.info_trigger = W.QLabel("—")
+            self.info_profile = W.QLabel("Off")
+            form.addRow("Device", self.info_device)
+            form.addRow("Temperature", self.info_temp)
+            form.addRow("Sound speed", self.info_speed)
+            form.addRow("Ping interval", self.info_interval)
+            form.addRow("HW trigger", self.info_trigger)
+            form.addRow("Range profile", self.info_profile)
+            col.addWidget(g)
+
             # acquisition
             g = W.QGroupBox("Acquisition")
             form = W.QFormLayout(g)
@@ -838,6 +856,22 @@ def build(service=None, settings=None):
             if not on:
                 self.status_temp.setText("")
                 self._last_hw_poll = 0.0
+                for lbl in (self.info_device, self.info_temp, self.info_speed, self.info_interval, self.info_trigger):
+                    lbl.setText("—")
+                    lbl.setStyleSheet("")
+                self.info_profile.setText("Off")
+            else:
+                fw = self.info.get("firmware")
+                fw_s = f" · FW {fw}" if fw else ""
+                self.info_device.setText(f"{self.info.get('model', '?')} · S/N {self.info.get('serial', '?')}{fw_s}")
+                if not p_live:
+                    self.info_temp.setText("N/A")
+                    self.info_trigger.setText("N/A")
+                elif not has_trig:
+                    self.info_trigger.setText("Not present")
+                else:
+                    self.info_trigger.setText("Off")
+                self._refresh_info_labels()
             self.playback.setVisible(bool(on and self.info and not self.info["live"]))
             self.act_export.setEnabled(bool(on and self.info and not self.info["live"]))
             if not on:
@@ -1028,6 +1062,7 @@ def build(service=None, settings=None):
                 self.ping_interval.blockSignals(True)
                 self.ping_interval.setValue(max(0, int(h["ping_interval"])))
                 self.ping_interval.blockSignals(False)
+            self._refresh_info_labels()
             self.range_stop.setValue(min(hi, float(self.settings.value(f"range_stop/{h['model']}", hi))))
             self.range_slider.setValue(int(self.range_stop.value() * 10))
 
@@ -1076,6 +1111,26 @@ def build(service=None, settings=None):
                 self.sound_speed.blockSignals(False)
                 self.apply_sound_speed()
 
+        def _refresh_info_labels(self):
+            if not self.info:
+                return
+            idx = self.ctl_head.currentData()
+            h = self.info["heads"][idx] if idx is not None and 0 <= idx < len(self.info["heads"]) else None
+            c = int(self.sound_speed.value()) if self.info.get("supports_status") else (
+                int(round(float(h["sound_speed"]))) if h and h.get("sound_speed") else None)
+            if c is not None:
+                tag = " (Saltwater)" if c == 1540 else (" (Freshwater)" if c == 1480 else "")
+                ov = int(self.replay_c.value())
+                ov_s = f" · override {ov} m/s" if ov >= 500 else ""
+                self.info_speed.setText(f"{c} m/s{tag}{ov_s}")
+            else:
+                self.info_speed.setText("—")
+            if self.info.get("supports_status"):
+                ms = int(self.ping_interval.value())
+                self.info_interval.setText("0 ms (auto)" if ms == 0 else f"{ms} ms ({1000.0 / ms:.1f} Hz)")
+            else:
+                self.info_interval.setText("—")
+
         def apply_sound_speed(self):
             if not (self.info and self.info["live"] and self.info.get("supports_status")):
                 return
@@ -1084,12 +1139,14 @@ def build(service=None, settings=None):
             idx = self.fluid.findData(c)
             self.fluid.setCurrentIndex(idx if idx >= 0 else 0)
             self.fluid.blockSignals(False)
-            self._call(self.c.sound_speed, self.ctl_head.currentData(), c)
+            if self._call(self.c.sound_speed, self.ctl_head.currentData(), c) is not None:
+                self._refresh_info_labels()
 
         def apply_ping_interval(self):
             if not (self.info and self.info["live"] and self.info.get("supports_status")):
                 return
-            self._call(self.c.ping_interval, self.ctl_head.currentData(), int(self.ping_interval.value()))
+            if self._call(self.c.ping_interval, self.ctl_head.currentData(), int(self.ping_interval.value())) is not None:
+                self._refresh_info_labels()
 
         def _trig_mode_changed(self, *_):
             has_trig = bool(self.info and self.info.get("external_trigger_present"))
@@ -1106,6 +1163,12 @@ def build(service=None, settings=None):
             r = self._call(self.c.trigger, mode=m, delay_ms=int(self.trig_delay.value()),
                            event=self.trig_event.currentData())
             if r is not None:
+                if m == "input":
+                    self.info_trigger.setText(f"Input (delay {int(self.trig_delay.value())} ms)")
+                elif m == "output":
+                    self.info_trigger.setText(f"Output ({self.trig_event.currentData()})")
+                else:
+                    self.info_trigger.setText("Off")
                 self.statusBar().showMessage(f"Hardware trigger set: {m}", 4000)
 
         def _image_opts(self):
@@ -1130,12 +1193,14 @@ def build(service=None, settings=None):
             return ["xy", "rtheta"] if self.profile_on.isChecked() else True
 
         def _image_opts_changed(self, *_):
+            self._refresh_info_labels()
             if self.info is not None and not self.local_images:
                 kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
                 self._call(self.c.image, True, self.smooth.isChecked(), kinds=kinds, **self._image_opts())
 
         def _profile_changed(self, *_):
             if not self.profile_on.isChecked():
+                self.info_profile.setText("Off")
                 for v in self.views.values():
                     v.clear_profile()
             if self.info is not None and not self.local_images:
@@ -1151,6 +1216,7 @@ def build(service=None, settings=None):
                 v.clear_profile()
                 return
             from .image import range_profile_from_rtheta
+            rp = None
             rt = (m.images or {}).get("rtheta")
             if rt is not None:
                 r_img, r_meta = rt
@@ -1159,16 +1225,23 @@ def build(service=None, settings=None):
                 rp = range_profile_from_rtheta(r_img, ranges, angles, threshold=int(self.profile_thr.value()),
                                                start_range=float(self.profile_start.value()),
                                                mode=self.profile_mode.currentData())
-                xs, ys = rp.to_xy(valid_only=False)
-                v.set_profile(xs, ys)
             elif self.local_images and h in self._configs:
                 from .image import range_profile
                 rp = range_profile(self._configs[h][1], m.ping, threshold=int(self.profile_thr.value()),
                                    start_range=float(self.profile_start.value()),
                                    mode=self.profile_mode.currentData(), smooth=self.smooth.isChecked(),
                                    **self._image_opts())
+            if rp is not None:
                 xs, ys = rp.to_xy(valid_only=False)
                 v.set_profile(xs, ys)
+                n_ok = int(rp.valid.sum())
+                if n_ok:
+                    i_min = int(np.nanargmin(rp.ranges))
+                    self.info_profile.setText(
+                        f"min {float(rp.ranges[i_min]):.2f} m @ {float(rp.bearings[i_min]):+.1f}° ({n_ok}/{rp.count})"
+                    )
+                else:
+                    self.info_profile.setText(f"no echo >= {rp.threshold}")
 
         def _ensure_sub(self):
             if self.sub is None:
@@ -1350,9 +1423,22 @@ def build(service=None, settings=None):
                     if temp is None:
                         self.status_temp.setText("Temp N/A")
                         self.status_temp.setStyleSheet("")
+                        self.info_temp.setText("N/A (no sensor)")
+                        self.info_temp.setStyleSheet("")
                     else:
+                        style = f"color: {theme.CORAL}; font-weight: bold" if temp >= 55.0 else ""
                         self.status_temp.setText(f"Temp {temp:.1f} °C")
-                        self.status_temp.setStyleSheet(f"color: {theme.CORAL}; font-weight: bold" if temp >= 55.0 else "")
+                        self.status_temp.setStyleSheet(style)
+                        self.info_temp.setText(f"{temp:.1f} °C")
+                        self.info_temp.setStyleSheet(style)
+                    tr = hw.get("trigger")
+                    if tr is not None:
+                        if not tr.get("enabled"):
+                            self.info_trigger.setText("Off")
+                        elif tr.get("direction") == "output":
+                            self.info_trigger.setText(f"Output ({tr.get('output_event_name', tr.get('output_event'))})")
+                        else:
+                            self.info_trigger.setText(f"Input (delay {tr.get('delay_ms', 0)} ms)")
             pb = st.get("playback")
             if pb and pb["n_pings"]:
                 n = pb["n_pings"]

@@ -22,7 +22,8 @@ from . import __version__
 from .server import _lite
 from .client import Client, ServerError
 
-COMMANDS = {"status", "discover", "connect", "disconnect", "heads", "range", "gain", "tvg", "start", "stop",
+COMMANDS = {"status", "sonar_status", "discover", "connect", "disconnect", "heads", "range", "gain", "tvg",
+            "sound_speed", "ping_interval", "trigger", "range_profile", "image", "start", "stop",
             "record", "stop_record", "mark"}
 RECORDINGS = (".son", ".aris", ".csv")
 SERVICE = {"name": "opensonar", "description": "Imaging sonar acquisition and recording", "icon": "mdi-radar",
@@ -47,7 +48,11 @@ pre{white-space:pre-wrap;margin:0;color:var(--dim);font-size:13px}a{color:var(--
 <button class="go" onclick="connect()">Connect</button><button onclick="cmd('disconnect')">Disconnect</button></div></section>
 <section><h2>PINGING</h2><div id="heads" class="row"></div><div class="row" style="margin-top:8px">
 range (m) <input type="number" id="range" step="0.5"><button onclick="setRange()">Set</button>
-<button class="go" onclick="start()">Start</button><button onclick="cmd('stop')">Stop</button></div></section>
+<button class="go" onclick="start()">Start</button><button onclick="cmd('stop')">Stop</button></div>
+<div class="row" style="margin-top:8px">
+sound speed (m/s) <input type="number" id="cspeed" value="1540" min="500" max="2500"><button onclick="setSpeed()">Set</button>
+<button onclick="setFluid('saltwater',1540)">Salt</button><button onclick="setFluid('freshwater',1480)">Fresh</button>
+interval (ms) <input type="number" id="pint" value="0" min="0" max="10000" step="50"><button onclick="setIntervalMs()">Set</button></div></section>
 <section><h2>RECORDING</h2><div class="row"><input id="name" placeholder="file name (default: UTC time)">
 <button class="rec" onclick="record()">Record</button><button onclick="cmd('stop_record')">Stop recording</button>
 <input id="mark" placeholder="note"><button onclick="cmd('mark',{text:$('mark').value})">Mark</button></div></section>
@@ -66,9 +71,19 @@ function heads(){return [...document.querySelectorAll('#heads input:checked')].m
 function connect(){cmd('connect',$('aris').checked?{source:$('ip').value||null,family:'aris'}:{source:$('ip').value||null})}
 function start(){cmd('start',{heads:heads().length?heads():[0]})}
 function setRange(){for(const h of heads())cmd('range',{head:h,stop:+$('range').value})}
+function setSpeed(){for(const h of heads())cmd('sound_speed',{head:h,value:+$('cspeed').value})}
+function setFluid(name,v){$('cspeed').value=v;for(const h of heads())cmd('sound_speed',{head:h,value:name})}
+function setIntervalMs(){for(const h of heads())cmd('ping_interval',{head:h,value:+$('pint').value})}
 function record(){const n=$('name').value||new Date().toISOString().replace(/[-:]/g,'').slice(0,15)+'Z';cmd('record',{path:n})}
 async function refresh(){try{const s=await (await fetch('api/status')).json();
- $('status').textContent=`connected: ${s.connected?s.source+' (serial '+s.serial+')':'no'}\\npinging: ${s.running?'heads '+s.heads:'no'}`+
+ let hwLine='';
+ if(s.connected&&s.supports_status){try{const r=await fetch('api/sonar_status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const j=await r.json();if(j.ok&&j.status){const t=j.status.temperature;const tr=j.status.trigger;
+   const ts=t==null?'N/A':t.toFixed(1)+' °C';
+   const trs=!s.external_trigger_present?'not present':(!tr||!tr.enabled?'off':(tr.direction=='output'?'output ('+(tr.output_event_name||tr.output_event)+')':'input ('+tr.delay_ms+' ms)'));
+   hwLine=`\\ntemperature: ${ts}  ·  hw trigger: ${trs}`}}catch(_){}}
+ const meta=s.connected?`\\nsound speed: ${s.sound_speed??'-'} m/s  ·  ping interval: ${s.ping_interval??0} ms`+(s.firmware?'  ·  fw '+s.firmware:''):'';
+ $('status').textContent=`connected: ${s.connected?(s.model?s.model+' · ':'')+s.source+' (serial '+s.serial+')':'no'}${meta}${hwLine}\\npinging: ${s.running?'heads '+s.heads:'no'}`+
  `\\nrecording: ${s.record?s.record.path+' - '+s.record.pings+' pings, '+(s.record.bytes/1e6).toFixed(1)+' MB, '+s.record.elapsed.toFixed(0)+' s':'no'}`+
  (s.error?'\\nerror: '+s.error:'')+(s.warning?'\\nwarning: '+s.warning:'');
  const f=await (await fetch('files')).json();const box=$('files');box.replaceChildren();
