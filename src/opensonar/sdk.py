@@ -93,6 +93,10 @@ class Head:
         return self.config.center_freq
 
     @property
+    def ping_interval(self):
+        return int(getattr(self.config, "ping_interval", 0)) if self.config is not None else 0
+
+    @property
     def n_pings(self):
         """Number of pings in the file; None when live."""
         return self.sonar._n_pings(self.index)
@@ -105,6 +109,18 @@ class Head:
 
     def adjust_tvg(self, tvg):
         self.sonar._adjust(self.index, "tvg", tvg)
+
+    def adjust_sound_speed(self, speed):
+        """Sets sound speed in water (m/s) on a live P900/M900 sonar head."""
+        self.sonar._adjust(self.index, "sound_speed", speed)
+
+    def adjust_fluid_type(self, fluid):
+        """Sets fluid preset ('saltwater'/0 -> 1540 m/s, 'freshwater'/1 -> 1480 m/s) on a live sonar."""
+        self.sonar._adjust(self.index, "fluid_type", fluid)
+
+    def adjust_ping_interval(self, milliseconds):
+        """Sets ping interval in ms (0 = free-run) on a live P900/M900 sonar head."""
+        self.sonar._adjust(self.index, "ping_interval", milliseconds)
 
     # --- pings ---
     def ping(self, i=None, timeout=None):
@@ -139,16 +155,29 @@ class Head:
         return Stream(self, real_time, on_ping, on_demand)
 
     # --- images ---
-    def image(self, ping, kind="xy", smooth=True, crop=False):
+    def image(self, ping, kind="xy", smooth=True, crop=False, *, res_policy=None, range_resolution=None,
+              xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
         """(u16 image, geometry) of the ping. kind: "xy" (fan) or "rtheta".
         smooth=False skips the 3x3 mean; crop=True (XY only) renders just the window within the
         ping's range, which is much faster on long-range heads used at short range."""
         render = {"xy": _image.xy, "rtheta": _image.rtheta}.get(kind)
         if render is None:
             raise ApiError(f"unknown image kind: {kind!r}")
+        kw = dict(res_policy=res_policy, range_resolution=range_resolution,
+                  clipping_threshold=clipping_threshold, noise_threshold=noise_threshold,
+                  sound_speed=sound_speed)
         if kind == "xy":
-            return render(self.config, ping, smooth, crop)
-        return render(self.config, ping, smooth)
+            return render(self.config, ping, smooth, crop, xy_size=xy_size, **kw)
+        return render(self.config, ping, smooth, **kw)
+
+    def range_profile(self, ping, *, threshold=1000, start_range=0.0, mode="max", smooth=True,
+                      res_policy=None, range_resolution=None, clipping_threshold=None,
+                      noise_threshold=None, sound_speed=None):
+        """1D range-vs-bearing contour (opensonar.image.RangeProfile) for the ping."""
+        return _image.range_profile(self.config, ping, threshold=threshold, start_range=start_range,
+                                    mode=mode, smooth=smooth, res_policy=res_policy,
+                                    range_resolution=range_resolution, clipping_threshold=clipping_threshold,
+                                    noise_threshold=noise_threshold, sound_speed=sound_speed)
 
     def frame(self, ping):
         """The ping as a common `opensonar.frame.Frame` (intensities on a range × beam angle grid)."""
@@ -176,6 +205,25 @@ class Sonar:
     @property
     def model(self):
         return self.name or (self.heads[0].model if self.heads else "")
+
+    @property
+    def external_trigger_present(self):
+        return False
+
+    def sonar_status(self):
+        raise ApiError("hardware status is only available on live P900/M900 sonars")
+
+    def temperature(self):
+        return self.sonar_status().temperature
+
+    def enable_external_trigger(self, delay_ms=0, force=False):
+        raise ApiError("external hardware trigger is only available on live P900/M900 sonars")
+
+    def disable_external_trigger(self, force=False):
+        raise ApiError("external hardware trigger is only available on live P900/M900 sonars")
+
+    def enable_external_trigger_output(self, event=0, force=False):
+        raise ApiError("external hardware trigger is only available on live P900/M900 sonars")
 
     def close(self):
         pass
@@ -237,6 +285,26 @@ class LiveSonar(Sonar):
         """Sonar clock − local clock (s), measured on connection; already removed from ping times."""
         return self._net.clock_offset
 
+    @property
+    def external_trigger_present(self):
+        return bool(self._net.external_trigger_present)
+
+    def sonar_status(self):
+        with self._lock:
+            return self._net.status()
+
+    def enable_external_trigger(self, delay_ms=0, force=False):
+        with self._lock:
+            return self._net.enable_external_trigger(delay_ms, force=force)
+
+    def disable_external_trigger(self, force=False):
+        with self._lock:
+            return self._net.disable_external_trigger(force=force)
+
+    def enable_external_trigger_output(self, event=0, force=False):
+        with self._lock:
+            return self._net.enable_external_trigger_output(event, force=force)
+
     def _n_pings(self, head):
         return None
 
@@ -254,6 +322,12 @@ class LiveSonar(Sonar):
                 self._net.adjust_gain(head, value)
             elif what == "tvg":
                 self._net.adjust_tvg(head, value)
+            elif what == "sound_speed":
+                self._net.adjust_sound_speed(head, value)
+            elif what == "fluid_type":
+                self._net.adjust_fluid_type(head, value)
+            elif what == "ping_interval":
+                self._net.adjust_ping_interval(head, value)
 
     def close(self):
         self._net.close()
@@ -281,12 +355,19 @@ class FrameHead(Head):
     def frame(self, ping):
         return ping
 
-    def image(self, ping, kind="xy", smooth=True, crop=False):
-        """(image, geometry) of the frame. kind: "xy" (fan) or "rtheta" (row 0 = far range).
-        smooth and crop do not apply: the frame is already beamformed and holds only its window."""
+    def image(self, ping, kind="xy", smooth=True, crop=False, *, res_policy=None, range_resolution=None,
+              xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
+        """(image, geometry) of the frame. kind: "xy" (fan) or "rtheta" (row 0 = far range)."""
         if kind not in ("xy", "rtheta"):
             raise ApiError(f"unknown image kind: {kind!r}")
-        return _frame.render(None, ping, kind)
+        return _frame.render(None, ping, kind, range_resolution=range_resolution,
+                             xy_size=xy_size, sound_speed=sound_speed)
+
+    def range_profile(self, ping, *, threshold=1000, start_range=0.0, mode="max", sound_speed=None, **_kw):
+        """1D range-vs-bearing contour (opensonar.image.RangeProfile) for the frame."""
+        img, geo = _frame.render(None, ping, "rtheta", sound_speed=sound_speed)
+        return _image.range_profile_from_rtheta(img, geo["ranges"], geo["angles"],
+                                                threshold=threshold, start_range=start_range, mode=mode)
 
     def __repr__(self):
         lo, hi = self.limits

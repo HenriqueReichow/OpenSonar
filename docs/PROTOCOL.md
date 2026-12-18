@@ -56,8 +56,10 @@ opensonar uses the TCP path for pings: it asks for one ping and reads the answer
 | 0x0007 | settings commit | u32 mode, text blob | C→S | open |
 | 0x0008 | time request | u32 s, u16 ms (client clock) | C→S | real |
 | 0x0009 | time response | the request echoed + u32 s, u16 ms (sonar clock) | S→C | real |
-| 0x0010 / 0x0011 | status request / response | empty / XML | C→S / S→C | open |
-| 0x0020 – 0x0022 | trigger control | small integers | C→S | open |
+| 0x0010 / 0x0011 | status request / response | empty / `<Status>` XML (`<temp internal="…"/>`, `<hw_trig>`) | C→S / S→C | real |
+| 0x0020 | enable external trigger (input) | u8 delay_ms (0..100) | C→S | real |
+| 0x0021 | disable external trigger | empty | C→S | real |
+| 0x0022 | enable external trigger output | u32 event (0=start_tx, 1=end_tx, 2=end_acq) | C→S | real |
 | 0x0030 | ping request | u32 head, u32 flags, u32 parameter | C→S | real |
 | 0x0031 | ping response | XML + attachments | S→C | real |
 
@@ -92,8 +94,8 @@ not answer. Range from 0 to 8 m on head 0:
 | range | `Head/Settings` | `WindowStart`, `WindowStop` (m) | real |
 | gain | `Head/Settings` | `Gain` | real |
 | TVG | `Head/Settings` | `TVG` | real |
-| sound speed | `Head/Settings` | `SoundSpeed` | open |
-| ping interval | `Head/Settings` | `PingInterval` | open |
+| sound speed | `Head/Settings` | `SoundSpeed` (m/s; saltwater=1540, freshwater=1480) | real |
+| ping interval | `Head/Settings` | `PingInterval` (ms; 0 = free-run) | real |
 
 The driver clamps the range to the head's `MinRange`…`MaxRange`. The configuration XML uses a
 lowercase `id` in `Head` and `Transducer`.
@@ -187,6 +189,6 @@ extra samples, left over from the last group of 3.
 - The same sonar can answer on several interfaces; count it once.
 
 ## 9. Still open
-- The multicast ping path (§1), and the status, echo and trigger messages.
+- The multicast ping path (§1) and the echo message.
 - The role of the reserved header field.
 - Real I/Q signals: none of our recordings has a Q channel.

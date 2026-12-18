@@ -8,6 +8,8 @@ Pipeline (everything from the file configuration, no tuned parameters):
      up to 2 sectors per pixel with blending weights in 1/32;
   4. rendering and 3x3 filter (default filter flags = 3).
 """
+import copy
+from dataclasses import dataclass
 import hashlib
 import threading
 from collections import OrderedDict
@@ -15,6 +17,81 @@ from collections import OrderedDict
 import numpy as np
 
 N_BEAMS = 128
+
+# Image resolution policies (bvt_head.h BVTImageRes)
+RES_OFF, RES_LOW, RES_MEDIUM, RES_HIGH, RES_AUTO = "off", "low", "medium", "high", "auto"
+_RES_POLICY_HOP = {
+    "auto": None, 4: None,
+    "high": 0x19, 3: 0x19,
+    "medium": 0x4C, 2: 0x4C,
+    "low": 0xA6, 1: 0xA6,
+    "off": 0x19, 0: 0x19,
+}
+
+
+@dataclass
+class RangeProfile:
+    """1D range-vs-bearing contour extracted from a ping (BVTRangeProfile parity)."""
+    ranges: np.ndarray            # float32 (N,), metres; NaN where no echo exceeded threshold
+    bearings: np.ndarray          # float32 (N,), degrees (+ clockwise viewed from above)
+    intensities: np.ndarray       # uint16 (N,), 0 where invalid
+    valid: np.ndarray             # bool (N,)
+    threshold: int                # uint16 intensity threshold used
+    start_range: float            # m, minimum detection range
+    range_resolution: float       # m per range bin
+    bearing_resolution: float     # deg per bearing step
+    fov_min: float                # deg
+    fov_max: float                # deg
+    mode: str = "max"             # "max" (strongest return) or "first" (nearest return above threshold)
+
+    @property
+    def count(self):
+        return int(self.ranges.size)
+
+    def to_xy(self, valid_only=False):
+        """Returns (x, y) in metres (x = starboard, y = forward)."""
+        r = self.ranges[self.valid] if valid_only else self.ranges
+        rad = np.deg2rad(self.bearings[self.valid] if valid_only else self.bearings)
+        return (r * np.sin(rad)).astype(np.float32), (r * np.cos(rad)).astype(np.float32)
+
+    def to_dict(self):
+        return {
+            "count": self.count,
+            "threshold": int(self.threshold),
+            "start_range": float(self.start_range),
+            "range_resolution": float(self.range_resolution),
+            "bearing_resolution": float(self.bearing_resolution),
+            "fov_min": float(self.fov_min),
+            "fov_max": float(self.fov_max),
+            "mode": self.mode,
+            "ranges": [None if not ok else round(float(v), 4) for v, ok in zip(self.ranges, self.valid)],
+            "bearings": [round(float(v), 4) for v in self.bearings],
+            "intensities": [int(v) for v in self.intensities],
+        }
+
+
+def _effective_head(head, sound_speed=None):
+    """Returns `head` unchanged, or a shallow copy with an overridden sound speed (m/s)."""
+    if sound_speed is None or float(sound_speed) <= 0 or float(sound_speed) == float(head.sound_speed):
+        return head
+    h = copy.copy(head)
+    h.sound_speed = float(sound_speed)
+    return h
+
+
+def _resolve_hop(head, ping, res_policy=None, range_resolution=None):
+    if range_resolution is not None and float(range_resolution) > 0:
+        fs = head_fs(head)
+        hop = int(round(float(range_resolution) * 2.0 * fs / float(head.sound_speed)))
+        return max(1, min(N_FFT, hop))
+    if res_policy is not None:
+        key = res_policy.strip().lower() if isinstance(res_policy, str) else int(res_policy)
+        if key not in _RES_POLICY_HOP:
+            raise ValueError(f"unknown res_policy {res_policy!r} (use auto, high, medium, low, or off)")
+        fixed = _RES_POLICY_HOP[key]
+        if fixed is not None:
+            return fixed
+    return auto_hop(ping.range_start, ping.range_stop)
 
 
 def hann_window(n):
@@ -141,10 +218,27 @@ def expected_samples(head, ping, tr):
     return int((ping.range_stop - ping.range_start) * 2.0 / head.sound_speed * head_fs(head))
 
 
-def centered_signal(head, ping, t):
+def centered_signal(head, ping, t, clipping_threshold=None, noise_threshold=None):
     """2048 - sample; a recorded ping shorter than its range is zero-padded at the end (live pings are
-    used as they come, `Ping.pad_to_window`)."""
+    used as they come, `Ping.pad_to_window`). Optional clipping/noise thresholds (0.0..1.0 of 12-bit
+    half-scale) null out-of-range A/D samples before the STFT."""
     x = F32(2048.0) - ping.signals[t].astype(F32)
+    if clipping_threshold is not None:
+        c = float(clipping_threshold)
+        if not 0.0 <= c <= 1.0:
+            raise ValueError(f"clipping_threshold must be in 0.0..1.0 (got {clipping_threshold})")
+        if c == 0.0:
+            x.fill(F32(0.0))
+        elif c < 1.0:
+            x = np.where(np.abs(x) > F32(2048.0 * c), F32(0.0), x)
+    if noise_threshold is not None:
+        nt = float(noise_threshold)
+        if not 0.0 <= nt <= 1.0:
+            raise ValueError(f"noise_threshold must be in 0.0..1.0 (got {noise_threshold})")
+        if nt >= 1.0:
+            x.fill(F32(0.0))
+        elif nt > 0.0:
+            x = np.where(np.abs(x) < F32(2048.0 * nt), F32(0.0), x)
     n = expected_samples(head, ping, head.transducers[t]) if getattr(ping, "pad_to_window", True) else 0
     if x.size < n:
         x = np.concatenate([x, np.zeros(n - x.size, F32)])
@@ -158,8 +252,8 @@ def _signal_len(head, ping, t):
     return n_sig
 
 
-def _sector_profile_fast(head, ping, t, frames, w, gain, idx, ok):
-    x = centered_signal(head, ping, t)
+def _sector_profile_fast(head, ping, t, frames, w, gain, idx, ok, clipping_threshold=None, noise_threshold=None):
+    x = centered_signal(head, ping, t, clipping_threshold=clipping_threshold, noise_threshold=noise_threshold)
     hop = x.size // frames
     need = (frames - 1) * hop + N_FFT
     xp = x if x.size >= need else np.pad(x, (0, need - x.size))
@@ -194,10 +288,11 @@ def _sector_limits(head, tr):
     return s, F32(v[0]), F32(v[1])
 
 
-def rtheta_geometry(head, ping):
+def rtheta_geometry(head, ping, *, res_policy=None, range_resolution=None, sound_speed=None):
     """Frames, frame rate, start (s), resolution, number of rows and angular grid of the image."""
+    head = _effective_head(head, sound_speed)
     fs = head_fs(head)
-    hop = auto_hop(ping.range_start, ping.range_stop)
+    hop = _resolve_hop(head, ping, res_policy=res_policy, range_resolution=range_resolution)
     frames = _signal_len(head, ping, 0) // hop
     if frames <= 0:
         raise ValueError("ping signal too short for range window")
@@ -221,7 +316,7 @@ def rtheta_geometry(head, ping):
     angles = fov[0] + ang_step * np.arange(cols)
     rows = frames
     ranges = (rows - 1 - np.arange(rows) + frame_shift + 1) * res
-    return dict(frames=frames, frame_rate=frame_rate, start=start, res=res, frame_shift=frame_shift,
+    return dict(frames=frames, frame_rate=frame_rate, start=start, res=res, frame_res=res, frame_shift=frame_shift,
                 rows=rows, cols=cols, angles=angles, ranges=ranges, fov=fov)
 
 
@@ -257,7 +352,7 @@ def rtheta_map(head, ping, geo, X=None, Y=None):
         with np.errstate(all="ignore"):
             f = c / (F32(4.0) * d * np.sin(s * ang).astype(F32))
             beam = N_BEAMS - np.rint((f - fs / 2) / (fs / N_FFT))
-        frame = np.rint(rl / geo["res"]) - geo["frame_shift"]
+        frame = np.rint(rl / geo.get("frame_res", geo["res"])) - geo["frame_shift"]
         ok_all[i] = (rl >= rmin) & (rl <= rmax) & (ang >= lo) & (ang <= hi) & (beam > 0) & (beam < N_BEAMS) \
             & (frame >= 0) & (frame < geo["frames"])
         beam_all[i] = np.clip(np.nan_to_num(beam, nan=0.0, posinf=0.0, neginf=0.0), -1, N_BEAMS).astype(np.int16)
@@ -350,11 +445,13 @@ def _sector_box_cached(head, n_points=2001):
     return v
 
 
-def xy_geometry(head, ping, crop=False):
+def xy_geometry(head, ping, crop=False, *, res_policy=None, range_resolution=None, xy_size=None, sound_speed=None):
     """Size, origin and pixel coordinates of the XY (fan) image.
     crop=True keeps only the window of pixels within the ping's stop range (the full image covers
-    the head's maximum range): the same pixels as the full image, without computing the rest."""
-    geo = rtheta_geometry(head, ping)
+    the head's maximum range): the same pixels as the full image, without computing the rest.
+    xy_size=(width, height) sets a preferred pixel size while preserving aspect ratio (0 = unconstrained)."""
+    head = _effective_head(head, sound_speed)
+    geo = rtheta_geometry(head, ping, res_policy=res_policy, range_resolution=range_resolution)
     res = geo["res"]
     if mapping_method(head) == 1:
         xmin, xmax, ymin, ymax = _sector_box_cached(head)
@@ -362,6 +459,22 @@ def xy_geometry(head, ping, crop=False):
         half = geo["fov"][1]
         xmax = float(np.sin(half) * head.range_max)
         xmin, ymin, ymax = -xmax, 0.0, float(head.range_max)
+    if xy_size is not None:
+        req_w, req_h = int(xy_size[0] or 0), int(xy_size[1] or 0)
+        if req_w < 0 or req_h < 0:
+            raise ValueError(f"xy_size dimensions must be >= 0 (got {xy_size!r})")
+        if req_w > 0 or req_h > 0:
+            if crop:
+                span_y = max(min(float(ymax), float(ping.range_stop)) - max(float(ymin), -float(ping.range_stop)), 1e-6)
+                span_x = max(min(float(xmax), float(ping.range_stop)) - max(float(xmin), -float(ping.range_stop)), 1e-6)
+            else:
+                span_x, span_y = max(float(xmax - xmin), 1e-6), max(float(ymax - ymin), 1e-6)
+            if req_w > 0 and req_h > 0:
+                res = F32(max(span_x / req_w, span_y / req_h))
+            elif req_h > 0:
+                res = F32(span_y / req_h)
+            else:
+                res = F32(span_x / req_w)
     cols = int(np.ceil((xmax - xmin) / res))
     rows = int(np.ceil((ymax - ymin) / res))
     origin_col = int(np.trunc(-xmin / res))
@@ -376,23 +489,74 @@ def xy_geometry(head, ping, crop=False):
     y1d = ((origin_row - np.arange(rows)) * res).astype(F32)
     X = np.broadcast_to(x1d[None, :], (rows, cols))
     Y = np.broadcast_to(y1d[:, None], (rows, cols))
-    return dict(geo, rows_xy=rows, cols_xy=cols, origin_col=origin_col, origin_row=origin_row, X=X, Y=Y)
+    return dict(geo, res=res, rows_xy=rows, cols_xy=cols, origin_col=origin_col, origin_row=origin_row, X=X, Y=Y)
 
 
-def rtheta(head, ping, smooth=True):
+def rtheta(head, ping, smooth=True, *, res_policy=None, range_resolution=None,
+           clipping_threshold=None, noise_threshold=None, sound_speed=None):
     """u16 R-Theta image (3x3 filter included; smooth=False skips the filter)."""
-    geo = rtheta_geometry(head, ping)
+    head = _effective_head(head, sound_speed)
+    geo = rtheta_geometry(head, ping, res_policy=res_policy, range_resolution=range_resolution)
     grid_id = ("rtheta", int(geo["rows"]), int(geo["cols"]), tuple(float(v) for v in geo["fov"]))
-    return _render(head, ping, geo, None, None, smooth=smooth, grid_id=grid_id), geo
+    return _render(head, ping, geo, None, None, smooth=smooth, grid_id=grid_id,
+                   clipping_threshold=clipping_threshold, noise_threshold=noise_threshold), geo
 
 
-def xy(head, ping, smooth=True, crop=False):
+def xy(head, ping, smooth=True, crop=False, *, res_policy=None, range_resolution=None,
+       xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
     """u16 XY (fan) image; row 0 = maximum y, sonar origin at geo['origin_row'/'origin_col'].
-    smooth=False skips the 3x3 mean ; crop=True renders only the
-    window within the ping's stop range (much faster when the range is short, see xy_geometry)."""
-    geo = xy_geometry(head, ping, crop)
+    smooth=False skips the 3x3 mean; crop=True renders only the window within the ping's stop range."""
+    head = _effective_head(head, sound_speed)
+    geo = xy_geometry(head, ping, crop, res_policy=res_policy, range_resolution=range_resolution, xy_size=xy_size)
     grid_id = ("xy", int(geo["rows_xy"]), int(geo["cols_xy"]), int(geo["origin_row"]), int(geo["origin_col"]))
-    return _render(head, ping, geo, geo["X"], geo["Y"], smooth=smooth, grid_id=grid_id), geo
+    return _render(head, ping, geo, geo["X"], geo["Y"], smooth=smooth, grid_id=grid_id,
+                   clipping_threshold=clipping_threshold, noise_threshold=noise_threshold), geo
+
+
+def range_profile_from_rtheta(img, ranges, angles_rad, *, threshold=1000, start_range=0.0, mode="max"):
+    """Extracts a 1D RangeProfile from any R-Theta image (row 0 = far range, row -1 = near range)."""
+    if mode not in ("max", "first"):
+        raise ValueError(f"range_profile mode must be 'max' or 'first' (got {mode!r})")
+    thr = max(0, min(int(threshold), 65535))
+    r_arr = np.asarray(ranges, dtype=np.float32)
+    a_deg = np.rad2deg(np.asarray(angles_rad, dtype=np.float32))
+    img_u16 = np.asarray(img, dtype=np.uint16)
+    n_rows, n_cols = img_u16.shape
+    mask = (img_u16 >= thr) & (r_arr[:, None] >= np.float32(start_range))
+    valid = mask.any(axis=0)
+    out_r = np.full(n_cols, np.nan, dtype=np.float32)
+    out_i = np.zeros(n_cols, dtype=np.uint16)
+    if np.any(valid):
+        cols = np.flatnonzero(valid)
+        if mode == "max":
+            masked_vals = np.where(mask[:, cols], img_u16[:, cols], 0)
+            row_idx = np.argmax(masked_vals, axis=0)
+        else:
+            # rows decrease in range (row 0 = far, row -1 = near), so nearest valid row is the last True
+            rev_idx = np.argmax(mask[::-1, cols], axis=0)
+            row_idx = (n_rows - 1) - rev_idx
+        out_r[cols] = r_arr[row_idx]
+        out_i[cols] = img_u16[row_idx, cols]
+    r_res = float(abs(r_arr[0] - r_arr[-1]) / max(n_rows - 1, 1)) if n_rows > 1 else 0.0
+    b_res = float(abs(a_deg[-1] - a_deg[0]) / max(n_cols - 1, 1)) if n_cols > 1 else 0.0
+    fov_min = float(min(a_deg[0], a_deg[-1])) if n_cols else 0.0
+    fov_max = float(max(a_deg[0], a_deg[-1])) if n_cols else 0.0
+    return RangeProfile(
+        ranges=out_r, bearings=a_deg, intensities=out_i, valid=valid,
+        threshold=thr, start_range=float(start_range), range_resolution=r_res,
+        bearing_resolution=b_res, fov_min=fov_min, fov_max=fov_max, mode=mode,
+    )
+
+
+def range_profile(head, ping, *, threshold=1000, start_range=0.0, mode="max", smooth=True,
+                  res_policy=None, range_resolution=None, clipping_threshold=None,
+                  noise_threshold=None, sound_speed=None):
+    """Computes a 1D RangeProfile (range + intensity per bearing) for a raw-signal ping."""
+    img, geo = rtheta(head, ping, smooth=smooth, res_policy=res_policy, range_resolution=range_resolution,
+                      clipping_threshold=clipping_threshold, noise_threshold=noise_threshold,
+                      sound_speed=sound_speed)
+    return range_profile_from_rtheta(img, geo["ranges"], geo["angles"],
+                                     threshold=threshold, start_range=start_range, mode=mode)
 
 
 def mapping_method(head):
@@ -442,7 +606,7 @@ def method0_map(head, ping, geo, X, Y, invert=False):
         with np.errstate(all="ignore"):
             f = c / (F32(4.0) * d * np.sin(phi).astype(F32))
             beam = N_BEAMS - np.rint((f - fs / 2) / (fs / N_FFT))
-        frame = np.rint(R / geo["res"]) - geo["frame_shift"]
+        frame = np.rint(R / geo.get("frame_res", geo["res"])) - geo["frame_shift"]
         ok = inside & (R >= rmin) & (R <= rmax) & (beam > 0) & (beam < N_BEAMS) \
             & (frame >= 0) & (frame < geo["frames"])
         beam = np.nan_to_num(beam).astype(np.int64)
@@ -462,7 +626,8 @@ def _map_key(head, geo, X, Y, grid_id=None):
                 for t in head.transducers)
     shape = (int(geo["rows"]), int(geo["cols"])) if X is None else X.shape
     h.update(repr((mapping_method(head), head.sound_speed, int(head_fs(head)), float(head.raw["f_a"]),
-                   float(head.range_min), float(head.range_max), trs, float(geo["res"]), int(geo["frames"]),
+                   float(head.range_min), float(head.range_max), trs, float(geo["res"]),
+                   float(geo.get("frame_res", geo["res"])), int(geo["frames"]),
                    int(geo["frame_shift"]), shape, grid_id)).encode())
     if grid_id is None:
         for v in (geo["ranges"], geo["angles"], X, Y):
@@ -507,7 +672,7 @@ def _map(head, ping, geo, X, Y, grid_id=None):
     return value
 
 
-def _render(head, ping, geo, X, Y, smooth=True, grid_id=None):
+def _render(head, ping, geo, X, Y, smooth=True, grid_id=None, clipping_threshold=None, noise_threshold=None):
     F = geo["frames"]
     n_tr = len(head.transducers)
     if n_tr:
@@ -518,7 +683,9 @@ def _render(head, ping, geo, X, Y, smooth=True, grid_id=None):
         base = F * np.arange(N_BEAMS, dtype=np.int64) - shift
         idx = base[None, :] + np.arange(F, dtype=np.int64)[:, None]
         ok = (idx >= 0) & (idx < N_BEAMS * F)
-        profiles = [_sector_profile_fast(head, ping, t, F, w, gain, idx, ok) for t in range(n_tr)]
+        profiles = [_sector_profile_fast(head, ping, t, F, w, gain, idx, ok,
+                                         clipping_threshold=clipping_threshold,
+                                         noise_threshold=noise_threshold) for t in range(n_tr)]
     else:
         profiles = []
     shape, idx1, g0_1, idx2, g0_2, g1_2, w0_2, w1_2 = _map(head, ping, geo, X, Y, grid_id)

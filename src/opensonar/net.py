@@ -9,6 +9,7 @@ produces, so `opensonar.image` renders them unchanged.
         img, geo = image.xy(s.heads[0], s.ping(0))
 """
 import ctypes
+from dataclasses import dataclass, field
 import select
 import socket
 import struct
@@ -29,6 +30,7 @@ MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 ECHO_REQ, ECHO_RES, SETTINGS_REQ, SETTINGS_UPDATE = 1, 2, 3, 4
 DISCOVERY_REQ, DISCOVERY_RES, SETTINGS_COMMIT, TIME_REQ, TIME_RES = 5, 6, 7, 8, 9
 STATUS_REQ, STATUS_RES, PING_REQ, PING_RES = 0x10, 0x11, 0x30, 0x31
+ENABLE_TRIGGER, DISABLE_TRIGGER, ENABLE_TRIGGER_OUTPUT = 0x20, 0x21, 0x22
 
 MASK_ALL = 0x2F              # sonar attributes, heads, pulse, normalization, network
 ALL_HEADS = 0xFF
@@ -36,9 +38,89 @@ PING_FLAGS = 0x21            # ping request flags (PROTOCOL.md §4.3)
 
 ORIENTATION = {"RIGHT": 0, "LEFT": 1, "RIGHTALT": 0x10, "LEFTALT": 0x11}
 
+# Fluid types (bvt_head.h BVTFluidType) and their nominal sound speeds (m/s)
+FLUID_SALTWATER, FLUID_FRESHWATER, FLUID_OTHER = 0, 1, 2
+FLUID_SOUND_SPEED = {
+    FLUID_SALTWATER: 1540, "saltwater": 1540, "salt": 1540,
+    FLUID_FRESHWATER: 1480, "freshwater": 1480, "fresh": 1480,
+}
+
+# Hardware trigger output events (bvt_sonar.h BVTTriggerOutputEvent)
+TRIGGER_START_TX, TRIGGER_END_TX, TRIGGER_END_ACQ = 0, 1, 2
+TRIGGER_EVENTS = {
+    0: 0, "start_tx": 0, "start_of_transmit": 0,
+    1: 1, "end_tx": 1, "end_of_transmit": 1,
+    2: 2, "end_acq": 2, "end_of_acquisition": 2,
+}
+TRIGGER_EVENT_NAMES = {0: "start_tx", 1: "end_tx", 2: "end_acq"}
+MAX_TRIGGER_DELAY_MS = 100
+
 
 class NetError(OpenSonarError):
     pass
+
+
+@dataclass
+class HardwareTriggerStatus:
+    """External hardware trigger state reported in <Status><hw_trig>."""
+    enabled: bool = False
+    direction: str = "input"         # "input" or "output"
+    delay_ms: int = 0                # input trigger delay (0..100 ms)
+    output_event: int = 0            # 0=start_tx, 1=end_tx, 2=end_acq
+
+    def to_dict(self):
+        return {
+            "enabled": bool(self.enabled),
+            "direction": self.direction,
+            "delay_ms": int(self.delay_ms),
+            "output_event": int(self.output_event),
+            "output_event_name": TRIGGER_EVENT_NAMES.get(int(self.output_event), str(self.output_event)),
+        }
+
+
+@dataclass
+class SonarStatus:
+    """Telemetry returned by StatusRequest (0x0010) / StatusResponse (0x0011)."""
+    temperature: float | None = None
+    trigger: HardwareTriggerStatus | None = None
+    attributes: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        return {
+            "temperature": None if self.temperature is None else float(self.temperature),
+            "trigger": None if self.trigger is None else self.trigger.to_dict(),
+            "attributes": dict(self.attributes),
+        }
+
+
+def status_from_xml(el):
+    """<Status> → SonarStatus (parses <temp internal="…"/>, <hw_trig enabled="…">, and fallback @temp)."""
+    if el.tag != "Status":
+        raise NetError(f"expected <Status>, got <{el.tag}>")
+    temp = None
+    temp_el = next((c for c in el if c.tag.lower() == "temp"), None)
+    if temp_el is not None and temp_el.get("internal") is not None:
+        temp = float(temp_el.get("internal"))
+    elif el.get("temp") is not None:
+        temp = float(el.get("temp"))
+    elif el.get("Temperature") is not None:
+        temp = float(el.get("Temperature"))
+    trig = None
+    trig_el = next((c for c in el if c.tag.lower() == "hw_trig"), None)
+    if trig_el is not None:
+        en_raw = (trig_el.get("enabled") or "0").strip().lower()
+        enabled = en_raw in ("1", "true", "yes")
+        direction, delay_ms, out_ev = "input", 0, 0
+        for child in trig_el:
+            tag = child.tag.lower()
+            if tag == "input":
+                direction = "input"
+                delay_ms = _i(child, "delay", 0)
+            elif tag == "output":
+                direction = "output"
+                out_ev = _i(child, "event", 0)
+        trig = HardwareTriggerStatus(enabled=enabled, direction=direction, delay_ms=delay_ms, output_event=out_ev)
+    return SonarStatus(temperature=temp, trigger=trig, attributes=dict(el.attrib))
 
 
 # ---------------------------------------------------------------- messages (§3)
@@ -202,6 +284,7 @@ def head_from_xml(head, attachments):
                      (p[0::2] + 1j * p[1::2]).astype(np.complex64), normalization, raw)
     cfg.window_start = _f(st, "WindowStart", cfg.range_min)
     cfg.window_stop = _f(st, "WindowStop", cfg.range_max)
+    cfg.ping_interval = _i(st, "PingInterval", 0)
     for t in head.findall("Transducer"):
         tr = Transducer(_i(t, "id"), _i(t, "HighFreq"), _i(t, "LowFreq"),
                         ORIENTATION.get((t.get("Orientation") or "RIGHT").upper(), 0))
@@ -397,6 +480,7 @@ class NetSonar:
         self.heads, self.config = [], None
         self.sonar_type = self.name = self.serial = self.firmware = None
         self.fpga = 0
+        self.external_trigger_present = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
         try:
@@ -515,6 +599,7 @@ class NetSonar:
         self.sonar_type = _i(sonar, "Type") if sonar.get("Type") is not None else None
         self.name = sonar.findtext("Name") or ""
         self.serial = sonar.get("SerialNumber")
+        self.external_trigger_present = (sonar.get("ExternalTriggerPresent") or "0").strip().lower() in ("1", "true")
         rev = sonar.find("Revision")
         self.firmware = _i(rev, "Firmware") if rev is not None else None
         self.fpga = _i(rev, "FPGA") if rev is not None else 0
@@ -535,6 +620,8 @@ class NetSonar:
             cfg.tvg_slope = float(attrs["TVG"])
         if "SoundSpeed" in attrs:
             cfg.sound_speed = int(float(attrs["SoundSpeed"]))
+        if "PingInterval" in attrs:
+            cfg.ping_interval = int(float(attrs["PingInterval"]))
 
     def sync_clock(self):
         """TimeRequest: offset = sonar clock − local midpoint; ping times are corrected by it (§4.4)."""
@@ -575,6 +662,73 @@ class NetSonar:
     def adjust_tvg(self, head, tvg):
         self._settings(head, TVG=float(tvg))
         self.heads[head].tvg_slope = float(tvg)
+
+    def adjust_sound_speed(self, head, speed):
+        """Sets the sonar's speed of sound in water (m/s) for `head`."""
+        c = int(round(float(speed)))
+        if not 500 <= c <= 2500:
+            raise ValueError(f"sound speed out of range (500..2500 m/s): {speed}")
+        self._settings(head, SoundSpeed=c)
+        with self._lock:
+            self.heads[head].sound_speed = c
+        return c
+
+    def adjust_fluid_type(self, head, fluid):
+        """Sets sound speed by fluid preset ('saltwater'/0 -> 1540 m/s, 'freshwater'/1 -> 1480 m/s)."""
+        key = fluid.strip().lower() if isinstance(fluid, str) else fluid
+        if key not in FLUID_SOUND_SPEED:
+            raise ValueError(f"unknown fluid type {fluid!r} (use 'saltwater' or 'freshwater')")
+        return self.adjust_sound_speed(head, FLUID_SOUND_SPEED[key])
+
+    def adjust_ping_interval(self, head, milliseconds):
+        """Sets the ping acquisition interval in ms (0 = free-run / on-demand)."""
+        ms = int(round(float(milliseconds)))
+        if ms < 0:
+            raise ValueError(f"ping interval must be >= 0 ms (got {milliseconds})")
+        self._settings(head, PingInterval=ms)
+        with self._lock:
+            self.heads[head].ping_interval = ms
+        return ms
+
+    # --- status & temperature (§3.3) ---
+    def status(self):
+        """StatusRequest (0x0010) → SonarStatus (internal temperature and hardware trigger state)."""
+        kind, body = self.request(STATUS_REQ)
+        if kind != STATUS_RES:
+            raise NetError(f"expected StatusResponse, got type {kind:#x}")
+        el, _ = read_xml(body)
+        return status_from_xml(el)
+
+    def temperature(self):
+        """Internal sonar temperature in °C, or None if the head has no temperature sensor."""
+        return self.status().temperature
+
+    # --- external hardware trigger (0x0020..0x0022) ---
+    def _check_trigger(self, force=False):
+        if not force and not self.external_trigger_present:
+            raise NetError("external hardware trigger is not present on this sonar")
+
+    def enable_external_trigger(self, delay_ms=0, force=False):
+        """Enables hardware trigger input (0x0020) with delay clamped to 0..100 ms."""
+        self._check_trigger(force)
+        delay = max(0, min(int(round(float(delay_ms))), MAX_TRIGGER_DELAY_MS))
+        self.send(ENABLE_TRIGGER, struct.pack(">B", delay))
+        return delay
+
+    def disable_external_trigger(self, force=False):
+        """Disables external hardware trigger (0x0021)."""
+        self._check_trigger(force)
+        self.send(DISABLE_TRIGGER)
+
+    def enable_external_trigger_output(self, event=TRIGGER_START_TX, force=False):
+        """Enables hardware trigger output (0x0022) on start_tx (0), end_tx (1), or end_acq (2)."""
+        self._check_trigger(force)
+        key = event.strip().lower() if isinstance(event, str) else int(event)
+        if key not in TRIGGER_EVENTS:
+            raise ValueError(f"unknown trigger output event {event!r} (use start_tx, end_tx, or end_acq)")
+        ev = TRIGGER_EVENTS[key]
+        self.send(ENABLE_TRIGGER_OUTPUT, struct.pack(">I", ev))
+        return ev
 
     # --- pings ---
     def ping(self, head=0, flags=PING_FLAGS, parameter=0xFFFFFFFF):

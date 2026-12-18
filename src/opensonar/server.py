@@ -124,11 +124,12 @@ class Renderer:
     def __init__(self, configs):
         self.configs = list(configs)
 
-    def render(self, head, ping, smooth=True, kinds=("xy",), timeout=60.0):
+    def render(self, head, ping, smooth=True, kinds=("xy",), timeout=60.0, image_opts=None):
         from .frame import render
+        kw = dict(image_opts or {})
         out = []
         for kind in kinds:
-            img, geo = render(self.configs[head], ping, kind, smooth, crop=True)
+            img, geo = render(self.configs[head], ping, kind, smooth, crop=True, **kw)
             out.append((kind, img, _lite(kind, geo)))
         return out
 
@@ -230,6 +231,8 @@ class Server:
         self.published, self.error, self.heads_on, self.image_kinds = 0, None, [], []
         self.config_ids = {}                      # head → id of its configuration (see `config`)
         self.smooth, self.speed = True, None
+        self.image_opts = {}                      # optional ImageGenerator overrides (res_policy, thresholds, sound_speed…)
+        self._last_pings = {}                     # head → most recent Ping/Frame (for range_profile queries)
         self.record_started, self.events_path, self.marks = None, None, 0
         self._seq = 0                             # ping counter of the PUB socket, never reset
         self._pub_lock = threading.Lock()         # ZeroMQ sockets are not thread-safe
@@ -343,12 +346,15 @@ class Server:
 
     def _send(self, h, p, render):
         """Publishes one ping (only one thread at a time: the publisher, or the command loop when stopped)."""
+        with self._lock:
+            self._last_pings[h] = p
+            img_opts = dict(self.image_opts)
         images = None
         if render:
             try:
                 if self.renderer is None:
                     self.renderer = Renderer([hd.config for hd in self.sonar.heads])
-                images = self.renderer.render(h, p, self.smooth, self.image_kinds)
+                images = self.renderer.render(h, p, self.smooth, self.image_kinds, image_opts=img_opts)
             except Exception as e:  # noqa: BLE001 — reported through `status`; the ping still goes out
                 with self._lock:
                     self.error = f"image: {type(e).__name__}: {e}"
@@ -451,6 +457,7 @@ class Server:
                     self.renderer.close()
                 self.sonar, self.serial, self.renderer = None, None, None
                 self.heads_on, self.config_ids, self.error, self.speed = [], {}, None, None
+                self._last_pings.clear()
         return {}
 
     def _need_sonar(self):
@@ -462,8 +469,11 @@ class Server:
         s = self._need_sonar()
         return {"source": str(s.source), "live": s.live, "model": s.model, "serial": self.serial,
                 "firmware": getattr(s, "firmware", None), "sonar_type": getattr(s, "sonar_type", None),
+                "external_trigger_present": bool(getattr(s, "external_trigger_present", False)),
+                "supports_status": hasattr(s, "_net") and hasattr(s._net, "status"),
                 "heads": [{"index": h.index, "model": h.model, "limits": list(h.limits),
                            "transducers": len(h.transducers), "gain": h.gain, "tvg": h.tvg,
+                           "sound_speed": h.sound_speed, "ping_interval": h.ping_interval,
                            "center_freq": h.center_freq, "n_pings": h.n_pings} for h in s.heads]}
 
     def cmd_range(self, head=0, start=None, stop=None):
@@ -478,6 +488,51 @@ class Server:
     def cmd_tvg(self, head=0, value=None):
         self._need_sonar().head(int(head)).adjust_tvg(float(value))
         return {}
+
+    def cmd_sound_speed(self, head=0, value=None):
+        h = self._need_sonar().head(int(head))
+        if isinstance(value, str) and not value.strip().replace(".", "", 1).isdigit():
+            h.adjust_fluid_type(value)
+        else:
+            h.adjust_sound_speed(float(value))
+        return {"sound_speed": h.sound_speed}
+
+    def cmd_ping_interval(self, head=0, value=None):
+        h = self._need_sonar().head(int(head))
+        h.adjust_ping_interval(int(round(float(value))))
+        return {"ping_interval": h.ping_interval}
+
+    def cmd_sonar_status(self):
+        """Queries hardware temperature & trigger status via StatusRequest (0x0010)."""
+        return {"status": self._need_sonar().sonar_status().to_dict()}
+
+    def cmd_trigger(self, mode="disable", delay_ms=0, event="start_tx", force=False):
+        """Configures external hardware trigger: mode = 'disable', 'input', or 'output'."""
+        s = self._need_sonar()
+        m = str(mode).strip().lower()
+        if m in ("disable", "off", "none"):
+            s.disable_external_trigger(force=bool(force))
+            return {"mode": "disable"}
+        if m == "input":
+            d = s.enable_external_trigger(delay_ms=int(delay_ms), force=bool(force))
+            return {"mode": "input", "delay_ms": d}
+        if m == "output":
+            ev = s.enable_external_trigger_output(event=event, force=bool(force))
+            return {"mode": "output", "event": ev}
+        raise OpenSonarError(f"trigger mode must be disable, input, or output (got {mode!r})")
+
+    def cmd_range_profile(self, head=0, threshold=1000, start_range=0.0, mode="max"):
+        """Extracts a 1D RangeProfile from the most recent ping on `head`."""
+        s = self._need_sonar()
+        h = s.head(int(head))
+        with self._lock:
+            p = self._last_pings.get(int(head))
+            opts = dict(self.image_opts)
+        if p is None:
+            raise OpenSonarError(f"no ping received yet on head {head}")
+        rp = h.range_profile(p, threshold=int(threshold), start_range=float(start_range),
+                             mode=str(mode), smooth=self.smooth, **opts)
+        return {"profile": rp.to_dict()}
 
     def cmd_start(self, heads=(0,), image=False, smooth=True, speed=None):
         s = self._need_sonar()
@@ -500,12 +555,29 @@ class Server:
         self._acq.start()
         return {"heads": heads}
 
-    def cmd_image(self, enabled=True, smooth=True, kinds=None):
-        """Turns the published images (kinds: xy and/or rtheta; default xy) and their 3x3 smoothing on/off,
-        also while running."""
+    def cmd_image(self, enabled=True, smooth=True, kinds=None, res_policy=None, range_resolution=None,
+                  xy_size=None, clipping_threshold=None, noise_threshold=None, sound_speed=None):
+        """Turns the published images (kinds: xy and/or rtheta; default xy), 3x3 smoothing, and
+        optional image generator overrides (res_policy, range_resolution, xy_size, thresholds,
+        sound_speed) on/off, also while running."""
         self.image_kinds = self._kinds(True if kinds is None else kinds) if enabled else []
         self.smooth = bool(smooth)
-        return {}
+        opts = {}
+        if res_policy is not None:
+            opts["res_policy"] = res_policy
+        if range_resolution is not None and float(range_resolution) > 0:
+            opts["range_resolution"] = float(range_resolution)
+        if xy_size is not None:
+            opts["xy_size"] = tuple(int(v) for v in xy_size)
+        if clipping_threshold is not None:
+            opts["clipping_threshold"] = float(clipping_threshold)
+        if noise_threshold is not None:
+            opts["noise_threshold"] = float(noise_threshold)
+        if sound_speed is not None and float(sound_speed) > 0:
+            opts["sound_speed"] = float(sound_speed)
+        with self._lock:
+            self.image_opts = opts
+        return {"image_opts": dict(opts)}
 
     def cmd_stop(self):
         self._stop_acquisition()
@@ -647,7 +719,7 @@ class Server:
                    "source": None if self.sonar is None else str(self.sonar.source), "serial": self.serial,
                    "running": self._running.is_set() or bool(self._pubt and self._pubt.is_alive()),
                    "heads": self.heads_on, "image": self.with_image, "images": self.image_kinds,
-                   "smooth": self.smooth, "speed": self.speed,
+                   "smooth": self.smooth, "speed": self.speed, "image_opts": dict(self.image_opts),
                    "clock_offset": None if self.sonar is None else float(getattr(self.sonar, "clock_offset", 0.0)),
                    "published": self.published, "recording": rec_path,
                    "recorded": self.recorded, "error": self.error,

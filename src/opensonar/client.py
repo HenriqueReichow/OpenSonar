@@ -74,13 +74,28 @@ class Client:
     def tvg(self, head, value):
         return self.call("tvg", head=head, value=value)
 
+    def sound_speed(self, head, value):
+        return self.call("sound_speed", head=head, value=value)
+
+    def ping_interval(self, head, value):
+        return self.call("ping_interval", head=head, value=value)
+
+    def sonar_status(self):
+        return self.call("sonar_status")["status"]
+
+    def trigger(self, mode="disable", delay_ms=0, event="start_tx", force=False):
+        return self.call("trigger", mode=mode, delay_ms=delay_ms, event=event, force=force)
+
+    def range_profile(self, head=0, threshold=1000, start_range=0.0, mode="max"):
+        return self.call("range_profile", head=head, threshold=threshold, start_range=start_range, mode=mode)["profile"]
+
     def start(self, heads=(0,), image=False, smooth=True, speed=None):
         """image: False, True (= XY) or a list of "xy"/"rtheta"."""
         heads = [heads] if isinstance(heads, int) else list(heads)
         return self.call("start", heads=heads, image=image, smooth=smooth, speed=speed)
 
-    def image(self, enabled=True, smooth=True, kinds=None):
-        return self.call("image", enabled=enabled, smooth=smooth, kinds=kinds)
+    def image(self, enabled=True, smooth=True, kinds=None, **opts):
+        return self.call("image", enabled=enabled, smooth=smooth, kinds=kinds, **opts)
 
     def config(self, head=None):
         return self.call("config", head=head)["heads"]

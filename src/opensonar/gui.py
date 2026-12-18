@@ -162,6 +162,8 @@ def build(service=None, settings=None):
             self._ruler_line = pg.PlotDataItem(pen=pg.mkPen(RULER, width=2), symbol="o", symbolSize=7,
                                                symbolBrush=RULER)
             self._ruler_text = pg.TextItem(color=RULER, anchor=(0, 1))
+            self._profile_line = pg.PlotDataItem(pen=pg.mkPen("#38bdf8", width=2))
+            self.addItem(self._profile_line)
             self.addItem(self._ruler_line)
             self.addItem(self._ruler_text)
             self.scene().sigMouseMoved.connect(self._moved)
@@ -260,6 +262,12 @@ def build(service=None, settings=None):
             self.ruler_points, self.ruler_distance = [], None
             self._ruler_line.setData([], [])
             self._ruler_text.setText("")
+
+        def set_profile(self, xs, ys):
+            self._profile_line.setData(xs, ys, connect="finite")
+
+        def clear_profile(self):
+            self._profile_line.setData([], [])
 
     def format_boxes(form, chosen, available):
         boxes = {}
@@ -382,6 +390,7 @@ def build(service=None, settings=None):
             self._configs = {}                   # head → (config_id, HeadConfig) for the images made here
             self._rate = []
             self.status = {}
+            self._last_hw_poll = 0.0
             self.recording, self.video = None, None      # (base path, formats), MP4 writer
             self._restored = False
             self._build()
@@ -496,6 +505,54 @@ def build(service=None, settings=None):
                 s.editingFinished.connect(lambda name=name: self.apply_setting(name))
             form.addRow("Gain", self.gain)
             form.addRow("TVG", self.tvg)
+            # sound speed & fluid preset
+            row = W.QHBoxLayout()
+            self.fluid = W.QComboBox()
+            self.fluid.addItem("Custom", None)
+            self.fluid.addItem("Saltwater (1540)", 1540)
+            self.fluid.addItem("Freshwater (1480)", 1480)
+            self.fluid.currentIndexChanged.connect(self._fluid_changed)
+            self.sound_speed = W.QSpinBox()
+            self.sound_speed.setRange(500, 2500)
+            self.sound_speed.setSuffix(" m/s")
+            self.sound_speed.setValue(1500)
+            self.sound_speed.setKeyboardTracking(False)
+            self.sound_speed.editingFinished.connect(self.apply_sound_speed)
+            row.addWidget(self.fluid, 1)
+            row.addWidget(self.sound_speed)
+            form.addRow("Sound speed", row)
+            # ping interval
+            self.ping_interval = W.QSpinBox()
+            self.ping_interval.setRange(0, 10000)
+            self.ping_interval.setSingleStep(50)
+            self.ping_interval.setSuffix(" ms")
+            self.ping_interval.setSpecialValueText("0 ms (auto)")
+            self.ping_interval.setKeyboardTracking(False)
+            self.ping_interval.editingFinished.connect(self.apply_ping_interval)
+            form.addRow("Ping interval", self.ping_interval)
+            # external hardware trigger
+            row = W.QHBoxLayout()
+            self.trig_mode = W.QComboBox()
+            self.trig_mode.addItem("Off", "disable")
+            self.trig_mode.addItem("Input", "input")
+            self.trig_mode.addItem("Output", "output")
+            self.trig_mode.currentIndexChanged.connect(self._trig_mode_changed)
+            self.trig_delay = W.QSpinBox()
+            self.trig_delay.setRange(0, 100)
+            self.trig_delay.setSuffix(" ms")
+            self.trig_delay.setToolTip("Input trigger delay (0..100 ms)")
+            self.trig_event = W.QComboBox()
+            self.trig_event.addItem("Start TX", "start_tx")
+            self.trig_event.addItem("End TX", "end_tx")
+            self.trig_event.addItem("End Acq", "end_acq")
+            self.btn_trig_apply = W.QPushButton("Set")
+            self.btn_trig_apply.clicked.connect(self.apply_trigger)
+            row.addWidget(self.trig_mode)
+            row.addWidget(self.trig_delay)
+            row.addWidget(self.trig_event)
+            row.addWidget(self.btn_trig_apply)
+            form.addRow("HW trigger", row)
+            self._trig_mode_changed()
             row = W.QHBoxLayout()
             self.btn_start = W.QPushButton("Start")
             self.btn_start.clicked.connect(self.start)
@@ -549,6 +606,66 @@ def build(service=None, settings=None):
             self.grid.toggled.connect(self._grid_changed)
             form.addRow(self.smooth)
             form.addRow(self.grid)
+            # image generator overrides (resolution policy, replay sound speed, noise/clipping thresholds)
+            self.res_policy = W.QComboBox()
+            for label, val in (("Auto", "auto"), ("High", "high"), ("Medium", "medium"), ("Low", "low")):
+                self.res_policy.addItem(label, val)
+            self.res_policy.currentIndexChanged.connect(self._image_opts_changed)
+            form.addRow("Resolution", self.res_policy)
+            self.replay_c = W.QSpinBox()
+            self.replay_c.setRange(0, 2500)
+            self.replay_c.setSuffix(" m/s")
+            self.replay_c.setSpecialValueText("auto (from sonar/file)")
+            self.replay_c.setKeyboardTracking(False)
+            self.replay_c.editingFinished.connect(self._image_opts_changed)
+            form.addRow("Speed override", self.replay_c)
+            row = W.QHBoxLayout()
+            self.noise_thr = W.QDoubleSpinBox()
+            self.noise_thr.setRange(0.0, 1.0)
+            self.noise_thr.setSingleStep(0.05)
+            self.noise_thr.setDecimals(2)
+            self.noise_thr.setPrefix("noise ")
+            self.noise_thr.setValue(0.0)
+            self.noise_thr.setKeyboardTracking(False)
+            self.noise_thr.editingFinished.connect(self._image_opts_changed)
+            self.clip_thr = W.QDoubleSpinBox()
+            self.clip_thr.setRange(0.0, 1.0)
+            self.clip_thr.setSingleStep(0.05)
+            self.clip_thr.setDecimals(2)
+            self.clip_thr.setPrefix("clip ")
+            self.clip_thr.setValue(1.0)
+            self.clip_thr.setKeyboardTracking(False)
+            self.clip_thr.editingFinished.connect(self._image_opts_changed)
+            row.addWidget(self.noise_thr)
+            row.addWidget(self.clip_thr)
+            form.addRow("Thresholds", row)
+            # 1D range profile contour overlay
+            self.profile_on = W.QCheckBox("Range profile overlay")
+            self.profile_on.toggled.connect(self._profile_changed)
+            form.addRow(self.profile_on)
+            row = W.QHBoxLayout()
+            self.profile_thr = W.QSpinBox()
+            self.profile_thr.setRange(0, 65535)
+            self.profile_thr.setSingleStep(250)
+            self.profile_thr.setValue(1000)
+            self.profile_thr.setPrefix("thr ")
+            self.profile_thr.setKeyboardTracking(False)
+            self.profile_thr.editingFinished.connect(self._profile_changed)
+            self.profile_start = W.QDoubleSpinBox()
+            self.profile_start.setRange(0.0, 200.0)
+            self.profile_start.setDecimals(1)
+            self.profile_start.setSuffix(" m")
+            self.profile_start.setValue(0.0)
+            self.profile_start.setKeyboardTracking(False)
+            self.profile_start.editingFinished.connect(self._profile_changed)
+            self.profile_mode = W.QComboBox()
+            self.profile_mode.addItem("Max", "max")
+            self.profile_mode.addItem("First", "first")
+            self.profile_mode.currentIndexChanged.connect(self._profile_changed)
+            row.addWidget(self.profile_thr)
+            row.addWidget(self.profile_start)
+            row.addWidget(self.profile_mode)
+            form.addRow("Profile", row)
             col.addWidget(g)
             col.addStretch(1)
 
@@ -571,13 +688,15 @@ def build(service=None, settings=None):
             self.status_rate = W.QLabel()
             self.status_lost = W.QLabel()
             self.status_utc = W.QLabel()
+            self.status_temp = W.QLabel()
             self.status_clock = W.QLabel()
             self.status_link = W.QLabel()                      # streaming sonars: no frames, reconnections
             self.status_link.setStyleSheet(f"color: {theme.WARN}; font-weight: bold")
             self.statusBar().addWidget(self.status_conn, 1)
             self.statusBar().addWidget(self.status_link)
             self.statusBar().addWidget(self.status_cursor)
-            for w in (self.status_rec, self.status_rate, self.status_lost, self.status_utc, self.status_clock):
+            for w in (self.status_rec, self.status_rate, self.status_lost, self.status_temp,
+                      self.status_utc, self.status_clock):
                 self.statusBar().addPermanentWidget(w)
             self._manual_widgets = (self.sensitivity, self.intensity, self.gamma)
             self._display_changed()
@@ -709,6 +828,16 @@ def build(service=None, settings=None):
             live = bool(on and self.info and self.info["live"])
             for w in (self.range_slider, self.range_start, self.range_stop, self.gain, self.tvg):
                 w.setEnabled(live)
+            p_live = bool(live and self.info.get("supports_status"))
+            for w in (self.fluid, self.sound_speed, self.ping_interval):
+                w.setEnabled(p_live)
+            has_trig = bool(live and self.info.get("external_trigger_present"))
+            for w in (self.trig_mode, self.btn_trig_apply):
+                w.setEnabled(has_trig)
+            self._trig_mode_changed()
+            if not on:
+                self.status_temp.setText("")
+                self._last_hw_poll = 0.0
             self.playback.setVisible(bool(on and self.info and not self.info["live"]))
             self.act_export.setEnabled(bool(on and self.info and not self.info["live"]))
             if not on:
@@ -886,6 +1015,19 @@ def build(service=None, settings=None):
             if h.get("tvg") is not None:
                 self.tvg.setValue(float(h["tvg"]))
             self.tvg.setEnabled(bool(self.info["live"]) and h.get("tvg") is not None)   # not every sonar has TVG
+            if h.get("sound_speed") is not None:
+                c = int(round(float(h["sound_speed"])))
+                self.sound_speed.blockSignals(True)
+                self.sound_speed.setValue(max(500, min(2500, c)))
+                self.sound_speed.blockSignals(False)
+                self.fluid.blockSignals(True)
+                idx = self.fluid.findData(c)
+                self.fluid.setCurrentIndex(idx if idx >= 0 else 0)
+                self.fluid.blockSignals(False)
+            if h.get("ping_interval") is not None:
+                self.ping_interval.blockSignals(True)
+                self.ping_interval.setValue(max(0, int(h["ping_interval"])))
+                self.ping_interval.blockSignals(False)
             self.range_stop.setValue(min(hi, float(self.settings.value(f"range_stop/{h['model']}", hi))))
             self.range_slider.setValue(int(self.range_stop.value() * 10))
 
@@ -926,6 +1068,108 @@ def build(service=None, settings=None):
             spin = self.gain if name == "gain" else self.tvg
             self._call(getattr(self.c, name), self.ctl_head.currentData(), spin.value())
 
+        def _fluid_changed(self, *_):
+            preset = self.fluid.currentData()
+            if preset is not None:
+                self.sound_speed.blockSignals(True)
+                self.sound_speed.setValue(int(preset))
+                self.sound_speed.blockSignals(False)
+                self.apply_sound_speed()
+
+        def apply_sound_speed(self):
+            if not (self.info and self.info["live"] and self.info.get("supports_status")):
+                return
+            c = int(self.sound_speed.value())
+            self.fluid.blockSignals(True)
+            idx = self.fluid.findData(c)
+            self.fluid.setCurrentIndex(idx if idx >= 0 else 0)
+            self.fluid.blockSignals(False)
+            self._call(self.c.sound_speed, self.ctl_head.currentData(), c)
+
+        def apply_ping_interval(self):
+            if not (self.info and self.info["live"] and self.info.get("supports_status")):
+                return
+            self._call(self.c.ping_interval, self.ctl_head.currentData(), int(self.ping_interval.value()))
+
+        def _trig_mode_changed(self, *_):
+            has_trig = bool(self.info and self.info.get("external_trigger_present"))
+            m = self.trig_mode.currentData()
+            self.trig_delay.setVisible(m == "input")
+            self.trig_event.setVisible(m == "output")
+            self.trig_delay.setEnabled(has_trig and m == "input")
+            self.trig_event.setEnabled(has_trig and m == "output")
+
+        def apply_trigger(self):
+            if not (self.info and self.info.get("external_trigger_present")):
+                return
+            m = self.trig_mode.currentData()
+            r = self._call(self.c.trigger, mode=m, delay_ms=int(self.trig_delay.value()),
+                           event=self.trig_event.currentData())
+            if r is not None:
+                self.statusBar().showMessage(f"Hardware trigger set: {m}", 4000)
+
+        def _image_opts(self):
+            opts = {}
+            pol = self.res_policy.currentData()
+            if pol and pol != "auto":
+                opts["res_policy"] = pol
+            c = int(self.replay_c.value())
+            if c >= 500:
+                opts["sound_speed"] = c
+            nt = float(self.noise_thr.value())
+            if nt > 0.0:
+                opts["noise_threshold"] = nt
+            ct = float(self.clip_thr.value())
+            if ct < 1.0:
+                opts["clipping_threshold"] = ct
+            return opts
+
+        def _image_kinds(self):
+            if self.local_images:
+                return False
+            return ["xy", "rtheta"] if self.profile_on.isChecked() else True
+
+        def _image_opts_changed(self, *_):
+            if self.info is not None and not self.local_images:
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, self.smooth.isChecked(), kinds=kinds, **self._image_opts())
+
+        def _profile_changed(self, *_):
+            if not self.profile_on.isChecked():
+                for v in self.views.values():
+                    v.clear_profile()
+            if self.info is not None and not self.local_images:
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, self.smooth.isChecked(), kinds=kinds, **self._image_opts())
+            if self.profile_on.isChecked():
+                for h, v in self.views.items():
+                    if v.last is not None:
+                        self._update_profile_overlay(h, v, v.last[2])
+
+        def _update_profile_overlay(self, h, v, m):
+            if not self.profile_on.isChecked():
+                v.clear_profile()
+                return
+            from .image import range_profile_from_rtheta
+            rt = (m.images or {}).get("rtheta")
+            if rt is not None:
+                r_img, r_meta = rt
+                ranges = np.linspace(r_meta["range_first"], r_meta["range_last"], r_img.shape[0], dtype=np.float32)
+                angles = np.linspace(r_meta["angle_first"], r_meta["angle_last"], r_img.shape[1], dtype=np.float32)
+                rp = range_profile_from_rtheta(r_img, ranges, angles, threshold=int(self.profile_thr.value()),
+                                               start_range=float(self.profile_start.value()),
+                                               mode=self.profile_mode.currentData())
+                xs, ys = rp.to_xy(valid_only=False)
+                v.set_profile(xs, ys)
+            elif self.local_images and h in self._configs:
+                from .image import range_profile
+                rp = range_profile(self._configs[h][1], m.ping, threshold=int(self.profile_thr.value()),
+                                   start_range=float(self.profile_start.value()),
+                                   mode=self.profile_mode.currentData(), smooth=self.smooth.isChecked(),
+                                   **self._image_opts())
+                xs, ys = rp.to_xy(valid_only=False)
+                v.set_profile(xs, ys)
+
         def _ensure_sub(self):
             if self.sub is None:
                 self.sub = Subscriber(self.service.pub, serial=self.info["serial"])
@@ -938,7 +1182,12 @@ def build(service=None, settings=None):
                 return
             self._ensure_sub()
             speed = None if self.info["live"] else self.speed.currentData()
-            if self._call(self.c.start, heads, not self.local_images, self.smooth.isChecked(), speed) is None:
+            if not self.local_images:
+                opts = self._image_opts()
+                if opts:
+                    self._call(self.c.image, True, self.smooth.isChecked(),
+                               kinds=["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"], **opts)
+            if self._call(self.c.start, heads, self._image_kinds(), self.smooth.isChecked(), speed) is None:
                 self._close_sub()
                 return
             self._rate = []
@@ -1019,6 +1268,8 @@ def build(service=None, settings=None):
                     self._make_image(h, m)
                 if v is not None and m.image is not None:
                     v.show_ping(m, self.mappers[h])
+                    if self.profile_on.isChecked():
+                        self._update_profile_overlay(h, v, m)
             m = latest.get(self.ctl_head.currentData())
             if m is not None and self.info and self.info["live"]:
                 self._show_sonar_range(m.ping.range_start, m.ping.range_stop)
@@ -1050,7 +1301,8 @@ def build(service=None, settings=None):
                     self._call(self.c.image, True, self.smooth.isChecked())
                     return
                 self._configs[h] = (cid, config_from_dict(d[0]))
-            img, geo = render(self._configs[h][1], m.ping, "xy", self.smooth.isChecked(), crop=True)
+            img, geo = render(self._configs[h][1], m.ping, "xy", self.smooth.isChecked(), crop=True,
+                              **self._image_opts())
             m.image, m.meta["image"] = img, _lite("xy", geo)
 
         @staticmethod
@@ -1090,6 +1342,17 @@ def build(service=None, settings=None):
             else:
                 self.status_clock.setText(f"sonar clock {off:+.3f} s")
             self.status_link.setText(self.link_message(st.get("link")))
+            if self.info.get("supports_status") and (time.monotonic() - self._last_hw_poll) >= 3.0:
+                self._last_hw_poll = time.monotonic()
+                hw = self._call(self.c.sonar_status, quiet=True, timeout=1.5)
+                if hw is not None:
+                    temp = hw.get("temperature")
+                    if temp is None:
+                        self.status_temp.setText("Temp N/A")
+                        self.status_temp.setStyleSheet("")
+                    else:
+                        self.status_temp.setText(f"Temp {temp:.1f} °C")
+                        self.status_temp.setStyleSheet(f"color: {theme.CORAL}; font-weight: bold" if temp >= 55.0 else "")
             pb = st.get("playback")
             if pb and pb["n_pings"]:
                 n = pb["n_pings"]
@@ -1320,7 +1583,8 @@ def build(service=None, settings=None):
 
         def _smooth_changed(self, on):
             if self.info is not None and not self.local_images:
-                self._call(self.c.image, True, bool(on))
+                kinds = ["xy", "rtheta"] if self.profile_on.isChecked() else ["xy"]
+                self._call(self.c.image, True, bool(on), kinds=kinds, **self._image_opts())
 
         def _grid_changed(self, on):
             for v in self.views.values():

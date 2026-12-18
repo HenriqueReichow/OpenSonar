@@ -23,7 +23,8 @@ from opensonar.son import SonFile  # noqa: E402
 
 from opensonar.net import (DISCOVERY_GROUP, PORT, ECHO_REQ, ECHO_RES, SETTINGS_REQ,  # noqa: E402
                          SETTINGS_UPDATE, DISCOVERY_REQ, DISCOVERY_RES, TIME_REQ, TIME_RES,
-                         STATUS_REQ, STATUS_RES, PING_REQ, PING_RES, message, xml_message,
+                         STATUS_REQ, STATUS_RES, ENABLE_TRIGGER, DISABLE_TRIGGER, ENABLE_TRIGGER_OUTPUT,
+                         PING_REQ, PING_RES, message, xml_message,
                          read_header, read_xml, udp_envelope, compress)
 
 NAMES = {1: "EchoReq", 2: "EchoRes", 3: "SettingsReq", 4: "SettingsUpdate", 5: "DiscoveryReq",
@@ -53,7 +54,8 @@ def crop(ping, start, stop):
 
 
 class Emulator:
-    def __init__(self, path, compress_signal=False, verbose=False, clock_offset=0.0, omit=(), iq=False):
+    def __init__(self, path, compress_signal=False, verbose=False, clock_offset=0.0, omit=(), iq=False,
+                 temperature=24.5, external_trigger=True):
         self.son = SonFile(path)
         self.head = self.son.heads[0]
         self.compress = compress_signal
@@ -62,6 +64,9 @@ class Emulator:
         self.verbose = verbose
         self.clock_offset = clock_offset   # s added to the clock reported in TimeResponse
         self.omit = list(omit)               # "Elem" or "Elem@attribute" to remove from <Sonar> (tests)
+        self.temperature = temperature
+        self.external_trigger = bool(external_trigger)
+        self.trigger_state = dict(enabled=False, direction="input", delay_ms=0, output_event=0)
         self.next_ping = 0
         p0 = self.son.ping(0)
         # state the client can adjust
@@ -81,7 +86,8 @@ class Emulator:
     def sonar_xml(self):
         c, b = self.head, self.head.raw
         attachments = []
-        sonar = ET.Element("Sonar", SerialNumber=str(self.son.serial or "0"), Mode="Normal")
+        sonar = ET.Element("Sonar", SerialNumber=str(self.son.serial or "0"), Mode="Normal",
+                           ExternalTriggerPresent="1" if self.external_trigger else "0")
         if self.son.sonar_type is not None:
             sonar.set("Type", str(self.son.sonar_type))
         if self.son.name:
@@ -223,7 +229,35 @@ class Emulator:
             now = time.time() + self.clock_offset
             return message(TIME_RES, body[:6] + struct.pack(">IH", int(now), int(now % 1 * 1000)), ident)
         if kind == STATUS_REQ:
-            return xml_message(STATUS_RES, ET.Element("Status", temp="20"), (), ident)
+            st = ET.Element("Status")
+            if self.temperature is not None:
+                ET.SubElement(st, "temp", internal=f"{float(self.temperature):.2f}")
+            if self.external_trigger:
+                with self.lock:
+                    ts = dict(self.trigger_state)
+                hw = ET.SubElement(st, "hw_trig", enabled="1" if ts["enabled"] else "0")
+                if ts["direction"] == "output":
+                    ET.SubElement(hw, "output", event=str(ts["output_event"]))
+                else:
+                    ET.SubElement(hw, "input", delay=str(ts["delay_ms"]))
+            return xml_message(STATUS_RES, st, (), ident)
+        if kind == ENABLE_TRIGGER:
+            delay = body[0] if body else 0
+            with self.lock:
+                self.trigger_state.update(enabled=True, direction="input", delay_ms=delay)
+            self.log(f"EnableTrigger input delay={delay} ms")
+            return None
+        if kind == DISABLE_TRIGGER:
+            with self.lock:
+                self.trigger_state["enabled"] = False
+            self.log("DisableTrigger")
+            return None
+        if kind == ENABLE_TRIGGER_OUTPUT:
+            ev = struct.unpack_from(">I", body)[0] if len(body) >= 4 else 0
+            with self.lock:
+                self.trigger_state.update(enabled=True, direction="output", output_event=ev)
+            self.log(f"EnableTriggerOutput event={ev}")
+            return None
         if kind == ECHO_REQ:
             return message(ECHO_RES, b"", ident)
         self.log(f"message ignored: {NAMES.get(kind, hex(kind))} ({len(body)} B)")
