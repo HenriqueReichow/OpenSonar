@@ -244,9 +244,12 @@ def copy_son(source, destination, pings=None):
 
 def raw_writer(path, sonar):
     """(writer, path) for the lossless recording of `sonar` in its own format: .son for raw-signal
-    sonars, .aris for the ones whose frames come from .aris data. `path` may have either extension
+    sonars, .aris for the ones whose frames come from .aris data, .oculus for a live .oculus sonar. `path` may have either extension
     or none; the right one is put in."""
-    base = os.path.splitext(path)[0] if os.path.splitext(path)[1].lower() in (".son", ".aris") else path
+    base = os.path.splitext(path)[0] if os.path.splitext(path)[1].lower() in (".son", ".aris", ".oculus") else path
+    if getattr(sonar, "sonar_type", None) == "oculus" and sonar.live:
+        from .formats.oculus import OculusWriter
+        return OculusWriter(base + ".oculus", sonar.model, sonar.serial), base + ".oculus"
     if getattr(sonar, "sonar_type", None) in ("ddf", "oculus", "glf"):
         raise OpenSonarError(f"a .{sonar.sonar_type} recording cannot be recorded raw again; record the images instead")
     if getattr(sonar, "sonar_type", None) == "aris":

@@ -113,3 +113,41 @@ class OculusFile:
             if self._db is not None:
                 self._db.close()
                 self._db = None
+
+
+class OculusWriter:
+    """Writes frames that came from a live .oculus sonar (they carry their ping message) to a .oculus file
+    that OculusFile reads: the tables above, one zlib-compressed ping message per `data` row."""
+
+    def __init__(self, path, model="Oculus", serial=0):
+        self.path, self.count = path, 0
+        if Path(path).exists():
+            Path(path).unlink()
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db.executescript(
+            "CREATE TABLE dataSources(dataSourceId INTEGER PRIMARY KEY, dataSourceType INT, dataSourceName TEXT);"
+            "CREATE TABLE dataSourceProperties(dataSourceId INT, key TEXT, value);"
+            "CREATE TABLE data(entryId INTEGER PRIMARY KEY, timestamp INT, type INT, dataSourceId INT,"
+            " length INT, payload BLOB);"
+            "CREATE TABLE metadata(key TEXT, value);")
+        self._db.execute("INSERT INTO dataSources VALUES (1, 0, ?)", (str(model),))
+        self._db.execute("INSERT INTO dataSourceProperties VALUES (1, 'serialNumber', ?)", (str(serial),))
+        self._db.execute("INSERT INTO metadata VALUES ('logVersion', 2)")
+        self._db.commit()
+
+    def add(self, frame, head=0):
+        if frame.raw_header is None or frame.raw_header[:2] != b"SO":
+            raise OculusError("only frames from a live .oculus sonar can be written")
+        msg = bytes(frame.raw_header)
+        payload = struct.pack("<I", len(msg)) + zlib.compress(msg, 1)
+        self._db.execute("INSERT INTO data VALUES (?, ?, 1, 1, ?, ?)",
+                         (self.count + 1, int(round(frame.timestamp * 1000)), len(payload), payload))
+        self.count += 1
+        if self.count % 50 == 0:
+            self._db.commit()
+
+    def close(self):
+        if self._db is not None:
+            self._db.commit()
+            self._db.close()
+            self._db = None

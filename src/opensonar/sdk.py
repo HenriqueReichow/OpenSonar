@@ -35,9 +35,14 @@ def open(source=None, **options):  # noqa: A001 — opensonar.open is the public
     options (.ddf file): sound_speed (m/s; these files do not record it, default 1457).
     family="aris": a live sonar that records .aris files (options: system_type, timeout, command_port,
     beacon_port, frame_ip); with source=None, the first one whose beacon is heard.
+    family="oculus": a live sonar that records .oculus files (options: port, mode, ping_rate, range, gain,
+    sound_speed, salinity); with source=None, the first one whose status broadcast is heard.
     """
-    if options.pop("family", None) == "aris":
+    family = options.pop("family", None)
+    if family == "aris":
         return LiveArisSonar(source, **options)
+    if family == "oculus":
+        return LiveOculusSonar(source, **options)
     if source is None:
         from .net import discover
         found = discover(options.pop("discovery_timeout", 2.0))
@@ -118,6 +123,14 @@ class Head:
         """Water type on a live sonar: P900/M900 'saltwater'/0 → 1540 m/s, 'freshwater'/1 → 1480 m/s;
         .aris family 'freshwater', 'brackish' or 'saltwater' (0/15/35 ppt; the sonar sets the sound speed)."""
         self.sonar._adjust(self.index, "fluid_type", fluid)
+
+    def adjust_frequency(self, mode):
+        """'low' or 'high' frequency of a live dual-frequency .oculus sonar."""
+        self.sonar._adjust(self.index, "frequency", mode)
+
+    def adjust_ping_rate(self, rate):
+        """Live .oculus sonar: 'lowest' (2 Hz), 'low' (5), 'normal' (10), 'high' (15), 'highest' (40), 'standby'."""
+        self.sonar._adjust(self.index, "ping_rate", rate)
 
     def adjust_ping_interval(self, milliseconds):
         """Sets ping interval in ms (0 = free-run) on a live P900/M900 sonar head."""
@@ -397,6 +410,8 @@ class LiveSonar(Sonar):
             self._net.adjust_fluid_type(head, value)
         elif what == "ping_interval":
             self._net.adjust_ping_interval(head, value)
+        else:
+            raise ApiError(f"{what} cannot be adjusted on this sonar")
 
     def network_settings(self):
         with self._lock:
@@ -596,6 +611,59 @@ class LiveArisSonar(Sonar):
 
     def close(self):
         self._net.close()
+
+
+class LiveOculusSonar(LiveArisSonar):
+    """A live sonar of the .oculus family (opensonar.oculus_net), one head whose pings are `Frame`s."""
+
+    def __init__(self, host=None, **options):
+        from . import oculus_net
+        if host is None:
+            found = oculus_net.discover(options.pop("discovery_timeout", 2.0),
+                                        options.get("status_port", oculus_net.STATUS_PORT))
+            if not found:
+                raise ApiError("no .oculus sonar status heard")
+            host = found[0]["host"]
+        Sonar.__init__(self, host)
+        self._net = oculus_net.OculusNet(host, **options)
+        r = self._net
+        first = r.wait_first(min(3.0, float(r.timeout))) or r.nominal_frame()
+        self.sonar_type, self.name, self.serial, self.firmware, self.fpga = "oculus", r.model, r.serial, "", ""
+        self.clock_offset = 0.0
+        self.heads = [FrameHead(self, 0, r.model, first)]
+        self._lock = threading.Lock()
+
+    @property
+    def gain(self):
+        return self._net.settings["gain"]
+
+    def _ping(self, head, i, timeout=None):
+        from .oculus_net import NoFrame
+        try:
+            return self._net.frame(timeout)
+        except NoFrame as e:
+            raise NoPing(str(e)) from None
+
+    def _adjust(self, head, what, value):
+        from .oculus_net import OculusNetError
+        try:
+            with self._lock:
+                if what == "range":
+                    self._net.adjust_range(value[1])        # the image always starts at the face
+                elif what == "gain":
+                    self._net.adjust_gain(value)
+                elif what == "sound_speed":
+                    self._net.adjust_sound_speed(value)
+                elif what == "fluid_type":
+                    self._net.adjust_salinity(value)
+                elif what == "frequency":
+                    self._net.adjust_mode(value)
+                elif what == "ping_rate":
+                    self._net.adjust_ping_rate(value)
+                else:
+                    raise ApiError(f"{what} cannot be adjusted on this sonar")
+        except OculusNetError as e:
+            raise ApiError(str(e)) from None
 
 
 # file extension → Sonar class; each sonar family registers its recording format here

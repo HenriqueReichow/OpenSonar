@@ -44,3 +44,8 @@ the message.
 
 ## Time
 `data.timestamp` is UTC in ms; the stored local time zone is not needed.
+
+## Writing
+`OculusWriter` writes the pings of a live sonar ([`OCULUS_LIVE.md`](OCULUS_LIVE.md)) with these tables
+(`dataSources`, `dataSourceProperties`, `data`, `metadata` with `logVersion` 2), each ping message zlib-compressed.
+opensonar reads them back; other programs have not been checked.

@@ -63,6 +63,9 @@ The sound speed sets the range of every sample, so it must match the water: abou
 **`.aris` family:** only the water type, `freshwater`, `brackish` or `saltwater` (0/15/35 ppt): the sonar
 works out the sound speed from it and its own temperature (`opensonar ctl sound_speed 0 saltwater`).
 
+**`.oculus` family:** a sound speed in m/s, or the water type (salinity in ppt) for the sonar to work it
+out; also `frequency` (`low`/`high`) and `ping_rate` instead of the ping interval ([`OCULUS_LIVE.md`](OCULUS_LIVE.md)).
+
 For a recording, the images can be made again with another sound speed without changing the file:
 `image` command with `sound_speed` (replay only).
 

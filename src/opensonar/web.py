@@ -25,7 +25,7 @@ from .client import Client, ServerError
 COMMANDS = {"status", "sonar_status", "discover", "connect", "disconnect", "heads", "range", "gain", "tvg",
             "sound_speed", "ping_interval", "trigger", "range_profile", "image", "start", "stop",
             "record", "stop_record", "mark"}
-RECORDINGS = (".son", ".aris", ".csv")
+RECORDINGS = (".son", ".aris", ".oculus", ".csv")
 SERVICE = {"name": "opensonar", "description": "Imaging sonar acquisition and recording", "icon": "mdi-radar",
            "company": "opensonar", "version": __version__, "webpage": "https://github.com/HenriqueReichow/OpenSonar",
            "api": "", "works_in_relative_paths": True}
@@ -44,7 +44,7 @@ pre{white-space:pre-wrap;margin:0;color:var(--dim);font-size:13px}a{color:var(--
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}#err{color:var(--coral)}
 </style></head><body><main><h1>OPENSONAR</h1>
 <section><h2>SONAR</h2><div class="row"><input id="ip" placeholder="IP, e.g. 192.168.1.45">
-<label><input type="checkbox" id="aris"> .aris family</label>
+<select id="family"><option value="">P900 / M900</option><option value="aris">.aris</option><option value="oculus">.oculus</option></select>
 <button class="go" onclick="connect()">Connect</button><button onclick="cmd('disconnect')">Disconnect</button></div></section>
 <section><h2>PINGING</h2><div id="heads" class="row"></div><div class="row" style="margin-top:8px">
 range (m) <input type="number" id="range" step="0.5"><button onclick="setRange()">Set</button>
@@ -68,7 +68,7 @@ function showHeads(j){if(!j.heads)return;const box=$('heads');box.replaceChildre
  const lbl=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.value=String(h.index);
  if(h.index==0)cb.checked=true;lbl.append(cb,` ${h.index} ${h.model||''} ${h.center_freq?Math.round(h.center_freq/1000)+' kHz':''}`);box.append(lbl)}}
 function heads(){return [...document.querySelectorAll('#heads input:checked')].map(e=>+e.value)}
-function connect(){cmd('connect',$('aris').checked?{source:$('ip').value||null,family:'aris'}:{source:$('ip').value||null})}
+function connect(){const f=$('family').value;cmd('connect',f?{source:$('ip').value||null,family:f}:{source:$('ip').value||null})}
 function start(){cmd('start',{heads:heads().length?heads():[0]})}
 function setRange(){for(const h of heads())cmd('range',{head:h,stop:+$('range').value})}
 function setSpeed(){for(const h of heads())cmd('sound_speed',{head:h,value:+$('cspeed').value})}
