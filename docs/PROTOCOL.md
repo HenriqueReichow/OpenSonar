@@ -53,7 +53,7 @@ opensonar uses the TCP path for pings: it asks for one ping and reads the answer
 | 0x0004 | settings update | XML + attachments | both | real |
 | 0x0005 | discovery request | empty | C→S (multicast) | real |
 | 0x0006 | discovery response | XML | S→C | real |
-| 0x0007 | settings commit | u32 mode, text blob | C→S | open |
+| 0x0007 | settings commit | u32 mode (0 = save, 2 = factory reset), u32 text len (0) | C→S | real |
 | 0x0008 | time request | u32 s, u16 ms (client clock) | C→S | real |
 | 0x0009 | time response | the request echoed + u32 s, u16 ms (sonar clock) | S→C | real |
 | 0x0010 / 0x0011 | status request / response | empty / XML | C→S / S→C | open |
@@ -97,6 +97,17 @@ not answer. Range from 0 to 8 m on head 0:
 
 The driver clamps the range to the head's `MinRange`…`MaxRange`. The configuration XML uses a
 lowercase `id` in `Head` and `Transducer`.
+
+### 4.5 Network configuration and factory reset
+Requesting `0x0003` with mask `0x20` (`MASK_NETWORK`) and head `0xFF` returns only `<Sonar><network>…</network></Sonar>`:
+```xml
+<message><Sonar><network>
+  <ipv4 addr="192.168.2.45" mask="255.255.255.0" gateway="" />
+  <dhcpserver enabled="false" />
+  <dhcpclient enabled="false" />
+</network></Sonar></message>
+```
+To change the sonar's IPv4 configuration, send `0x0004` (`SettingsUpdate`, ID 0) with `<Sonar><network>…</network></Sonar>` (for DHCP client mode, only `<dhcpclient enabled="true" />`), followed by `0x0007` (`SettingsCommit`, ID 0) with `mode = 0` and an empty text blob (`>II(0, 0)`). Sending `0x0007` with `mode = 2` (`>II(2, 0)`) reverts all user settings to factory defaults (`192.168.1.45`). Committed network changes take effect after power-cycling the sonar (leave power off ≥ 10 s).
 
 ### 4.3 Ping on request
 **Ping request** with the head, flags **0x21** and parameter 0xFFFFFFFF, and a new ID. The sonar answers

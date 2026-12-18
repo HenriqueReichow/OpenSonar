@@ -65,6 +65,15 @@ class Client:
     def heads(self):
         return self.call("heads")
 
+    def sonar_network(self):
+        return self.call("sonar_network")["network"]
+
+    def set_sonar_network(self, **kwargs):
+        return self.call("set_sonar_network", **kwargs)
+
+    def revert_factory(self):
+        return self.call("revert_factory")
+
     def range(self, head, start, stop):
         return self.call("range", head=head, start=start, stop=stop)
 

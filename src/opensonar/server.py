@@ -462,9 +462,29 @@ class Server:
         s = self._need_sonar()
         return {"source": str(s.source), "live": s.live, "model": s.model, "serial": self.serial,
                 "firmware": getattr(s, "firmware", None), "sonar_type": getattr(s, "sonar_type", None),
+                "supports_network": hasattr(s, "_net") and hasattr(s._net, "set_network_settings"),
                 "heads": [{"index": h.index, "model": h.model, "limits": list(h.limits),
                            "transducers": len(h.transducers), "gain": h.gain, "tvg": h.tvg,
                            "center_freq": h.center_freq, "n_pings": h.n_pings} for h in s.heads]}
+
+    def cmd_sonar_network(self):
+        """Reads the sonar's stored IPv4 configuration (<network>)."""
+        ns = self._need_sonar().network_settings()
+        return {"network": ns.to_dict()}
+
+    def cmd_set_sonar_network(self, ip=None, mask=None, gateway=None, dhcp_client=None,
+                              dhcp_server=None, multicast=None, multicast_port=None):
+        """Updates and commits the sonar's IPv4 configuration (takes effect after >= 10 s power cycle)."""
+        ns = self._need_sonar().set_network_settings(
+            ip=ip, mask=mask, gateway=gateway, dhcp_client=dhcp_client,
+            dhcp_server=dhcp_server, multicast=multicast, multicast_port=multicast_port,
+        )
+        return {"network": ns.to_dict(), "restart_required": True}
+
+    def cmd_revert_factory(self):
+        """Reverts all user settings on the sonar to factory defaults (IP 192.168.1.45 on next boot)."""
+        ns = self._need_sonar().revert_factory_settings()
+        return {"network": ns.to_dict() if ns is not None else None, "restart_required": True}
 
     def cmd_range(self, head=0, start=None, stop=None):
         h = self._need_sonar().head(int(head))

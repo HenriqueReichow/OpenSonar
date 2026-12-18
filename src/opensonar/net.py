@@ -9,6 +9,8 @@ produces, so `opensonar.image` renders them unchanged.
         img, geo = image.xy(s.heads[0], s.ping(0))
 """
 import ctypes
+from dataclasses import dataclass
+import ipaddress
 import select
 import socket
 import struct
@@ -31,14 +33,131 @@ DISCOVERY_REQ, DISCOVERY_RES, SETTINGS_COMMIT, TIME_REQ, TIME_RES = 5, 6, 7, 8, 
 STATUS_REQ, STATUS_RES, PING_REQ, PING_RES = 0x10, 0x11, 0x30, 0x31
 
 MASK_ALL = 0x2F              # sonar attributes, heads, pulse, normalization, network
+MASK_NETWORK = 0x20          # network configuration only (<network>)
 ALL_HEADS = 0xFF
 PING_FLAGS = 0x21            # ping request flags (PROTOCOL.md §4.3)
+COMMIT_SAVE = 0              # SettingsCommit mode: persist current settings to non-volatile memory
+COMMIT_FACTORY = 2           # SettingsCommit mode: revert all user settings to factory defaults (192.168.1.45)
 
 ORIENTATION = {"RIGHT": 0, "LEFT": 1, "RIGHTALT": 0x10, "LEFTALT": 0x11}
 
 
 class NetError(OpenSonarError):
     pass
+
+
+@dataclass
+class NetworkSettings:
+    """Sonar IPv4 network configuration (<network> in PROTOCOL.md §5).
+
+    Changes committed to the sonar take effect on its next power cycle (leave power off >= 10 s).
+    """
+    ip: str = ""
+    mask: str = "255.255.255.0"
+    gateway: str = ""
+    dhcp_client: bool = False
+    dhcp_server: bool = False
+    multicast: str = ""
+    multicast_port: int = 0
+
+    def to_dict(self):
+        return {
+            "ip": self.ip,
+            "mask": self.mask,
+            "gateway": self.gateway,
+            "dhcp_client": bool(self.dhcp_client),
+            "dhcp_server": bool(self.dhcp_server),
+            "multicast": self.multicast,
+            "multicast_port": int(self.multicast_port),
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(
+            ip=str(d.get("ip", "") or ""),
+            mask=str(d.get("mask", "255.255.255.0") or "255.255.255.0"),
+            gateway=str(d.get("gateway", "") or ""),
+            dhcp_client=bool(d.get("dhcp_client", False)),
+            dhcp_server=bool(d.get("dhcp_server", False)),
+            multicast=str(d.get("multicast", "") or ""),
+            multicast_port=int(d.get("multicast_port", 0) or 0),
+        )
+
+
+def _bool_attr(el, name, default=False):
+    if el is None:
+        return default
+    v = el.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("true", "1", "yes")
+
+
+def network_from_xml(sonar):
+    """<Sonar>/<network> → NetworkSettings, or None if the element is absent."""
+    net_el = sonar.find("network")
+    if net_el is None:
+        return None
+    ipv4 = net_el.find("ipv4")
+    mc = net_el.find("multicast")
+    return NetworkSettings(
+        ip=(ipv4.get("addr") or "") if ipv4 is not None else "",
+        mask=(ipv4.get("mask") or "255.255.255.0") if ipv4 is not None else "255.255.255.0",
+        gateway=(ipv4.get("gateway") or "") if ipv4 is not None else "",
+        dhcp_client=_bool_attr(net_el.find("dhcpclient"), "enabled", False),
+        dhcp_server=_bool_attr(net_el.find("dhcpserver"), "enabled", False),
+        multicast=(mc.get("addr") or "") if mc is not None else "",
+        multicast_port=_i(mc, "port", 0) if mc is not None else 0,
+    )
+
+
+def validate_network_settings(ns):
+    """Validates IPv4 fields before sending a persistent network update to the sonar."""
+    if ns.dhcp_client and ns.dhcp_server:
+        raise ValueError("DHCP server cannot be enabled when DHCP client mode is selected")
+    if not ns.dhcp_client:
+        try:
+            addr = ipaddress.IPv4Address(ns.ip.strip())
+        except ValueError:
+            raise ValueError(f"invalid IPv4 address: {ns.ip!r}") from None
+        if addr.is_unspecified or addr.is_multicast or addr.is_loopback or str(addr) == "255.255.255.255":
+            raise ValueError(f"unusable static IPv4 address: {addr}")
+        try:
+            net_obj = ipaddress.IPv4Network(f"0.0.0.0/{ns.mask.strip()}", strict=False)
+            if str(net_obj.netmask) != ns.mask.strip() or net_obj.prefixlen in (0, 32):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"invalid IPv4 subnet mask: {ns.mask!r}") from None
+        if ns.gateway.strip():
+            try:
+                gw = ipaddress.IPv4Address(ns.gateway.strip())
+            except ValueError:
+                raise ValueError(f"invalid IPv4 gateway: {ns.gateway!r}") from None
+            if gw.is_multicast or gw.is_loopback:
+                raise ValueError(f"unusable IPv4 gateway: {gw}")
+    if ns.multicast.strip():
+        try:
+            mc = ipaddress.IPv4Address(ns.multicast.strip())
+        except ValueError:
+            raise ValueError(f"invalid IPv4 multicast address: {ns.multicast!r}") from None
+        if not mc.is_multicast and not mc.is_unspecified:
+            raise ValueError(f"not a multicast IPv4 address: {mc}")
+
+
+def network_to_xml(ns):
+    """NetworkSettings → <Sonar><network>…</network></Sonar> matching the official SDK wire format."""
+    validate_network_settings(ns)
+    sonar = ET.Element("Sonar")
+    net_el = ET.SubElement(sonar, "network")
+    if ns.dhcp_client:
+        ET.SubElement(net_el, "dhcpclient", enabled="true")
+    else:
+        ET.SubElement(net_el, "ipv4", addr=ns.ip.strip(), mask=ns.mask.strip(), gateway=ns.gateway.strip())
+        ET.SubElement(net_el, "dhcpserver", enabled="true" if ns.dhcp_server else "false")
+        ET.SubElement(net_el, "dhcpclient", enabled="false")
+        if ns.multicast.strip():
+            ET.SubElement(net_el, "multicast", addr=ns.multicast.strip(), port=str(int(ns.multicast_port)))
+    return sonar
 
 
 # ---------------------------------------------------------------- messages (§3)
@@ -395,6 +514,7 @@ class NetSonar:
         self._error = None
         self.clock_offset = 0.0           # sonar clock − local clock (s)
         self.heads, self.config = [], None
+        self.network = None               # NetworkSettings parsed from <network>, if reported
         self.sonar_type = self.name = self.serial = self.firmware = None
         self.fpga = 0
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -504,7 +624,10 @@ class NetSonar:
         if sonar.tag != "Sonar":
             raise NetError(f"expected <Sonar>, got <{sonar.tag}>")
         if partial:
+            net_cfg = network_from_xml(sonar)
             with self._lock:
+                if net_cfg is not None:
+                    self.network = net_cfg
                 for head in sonar.findall("Head"):
                     i = _i(head, "id")
                     st = head.find("Settings")
@@ -512,6 +635,7 @@ class NetSonar:
                         self._apply_settings(self.heads[i], st.attrib)
             return
         self.config = sonar
+        self.network = network_from_xml(sonar)
         self.sonar_type = _i(sonar, "Type") if sonar.get("Type") is not None else None
         self.name = sonar.findtext("Name") or ""
         self.serial = sonar.get("SerialNumber")
@@ -575,6 +699,64 @@ class NetSonar:
     def adjust_tvg(self, head, tvg):
         self._settings(head, TVG=float(tvg))
         self.heads[head].tvg_slope = float(tvg)
+
+    # --- network configuration (§4.5) ---
+    def network_settings(self):
+        """Requests the sonar's stored <network> configuration (MASK_NETWORK=0x20)."""
+        kind, body = self.request(SETTINGS_REQ, struct.pack(">IB", MASK_NETWORK, ALL_HEADS))
+        if kind != SETTINGS_UPDATE:
+            raise NetError(f"expected SettingsUpdate, got type {kind:#x}")
+        sonar, _ = read_xml(body)
+        if sonar.tag != "Sonar":
+            raise NetError(f"expected <Sonar>, got <{sonar.tag}>")
+        ns = network_from_xml(sonar)
+        if ns is None:
+            raise NetError("the sonar did not report <network> settings")
+        with self._lock:
+            self.network = ns
+        return ns
+
+    def set_network_settings(self, *, ip=None, mask=None, gateway=None, dhcp_client=None,
+                             dhcp_server=None, multicast=None, multicast_port=None, verify=True):
+        """Updates and commits the sonar's IPv4 settings (takes effect after a >= 10 s power cycle).
+
+        Unspecified fields keep their current values on the sonar. Sends SettingsUpdate (0x0004)
+        followed by SettingsCommit (0x0007, mode=0), then reads back via MASK_NETWORK when verify=True.
+        """
+        cur = self.network or self.network_settings()
+        new_dhcp_client = cur.dhcp_client if dhcp_client is None else bool(dhcp_client)
+        if dhcp_server is None:
+            new_dhcp_server = False if new_dhcp_client else cur.dhcp_server
+        else:
+            new_dhcp_server = bool(dhcp_server)
+        ns = NetworkSettings(
+            ip=cur.ip if ip is None else str(ip).strip(),
+            mask=cur.mask if mask is None else str(mask).strip(),
+            gateway=cur.gateway if gateway is None else str(gateway).strip(),
+            dhcp_client=new_dhcp_client,
+            dhcp_server=new_dhcp_server,
+            multicast=cur.multicast if multicast is None else str(multicast).strip(),
+            multicast_port=cur.multicast_port if multicast_port is None else int(multicast_port),
+        )
+        sonar = network_to_xml(ns)
+        try:
+            with self._send_lock:
+                self._sock.sendall(xml_message(SETTINGS_UPDATE, sonar))
+                self._sock.sendall(message(SETTINGS_COMMIT, struct.pack(">II", COMMIT_SAVE, 0)))
+        except OSError as e:
+            raise NetError(f"network settings commit failed: {e}") from None
+        if verify:
+            return self.network_settings()
+        with self._lock:
+            self.network = ns
+        return ns
+
+    def revert_factory_settings(self, verify=True):
+        """Reverts all user settings on the sonar to factory defaults (IP 192.168.1.45) on next boot."""
+        self.send(SETTINGS_COMMIT, struct.pack(">II", COMMIT_FACTORY, 0))
+        if verify:
+            return self.network_settings()
+        return None
 
     # --- pings ---
     def ping(self, head=0, flags=PING_FLAGS, parameter=0xFFFFFFFF):

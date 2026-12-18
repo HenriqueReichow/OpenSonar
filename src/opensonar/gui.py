@@ -363,6 +363,94 @@ def build(service=None, settings=None):
                         formats=[f for f, b in self.boxes.items() if b.isChecked()], kind=self.kind.currentText(),
                         out_dir=self.out.text())
 
+    class SonarNetworkDialog(QtWidgets.QDialog):
+        """View or change a connected P900/M900 sonar's stored IPv4 settings."""
+
+        def __init__(self, parent, current, label=""):
+            super().__init__(parent)
+            self.setWindowTitle(f"Sonar IP settings — {label}" if label else "Sonar IP settings")
+            self.action = None
+            form = QtWidgets.QFormLayout(self)
+            self.mode = QtWidgets.QComboBox()
+            self.mode.addItem("Static IP", False)
+            self.mode.addItem("DHCP client", True)
+            self.mode.setCurrentIndex(1 if current.get("dhcp_client") else 0)
+            self.mode.currentIndexChanged.connect(self._mode_changed)
+            form.addRow("Address mode", self.mode)
+            self.ip = QtWidgets.QLineEdit(str(current.get("ip", "")))
+            self.ip.setPlaceholderText("e.g. 192.168.2.45")
+            form.addRow("IPv4 address", self.ip)
+            self.mask = QtWidgets.QLineEdit(str(current.get("mask", "255.255.255.0")))
+            self.mask.setPlaceholderText("255.255.255.0")
+            form.addRow("Subnet mask", self.mask)
+            self.gateway = QtWidgets.QLineEdit(str(current.get("gateway", "")))
+            self.gateway.setPlaceholderText("optional")
+            form.addRow("Gateway", self.gateway)
+            self.dhcp_server = QtWidgets.QCheckBox("Enable sonar DHCP server")
+            self.dhcp_server.setChecked(bool(current.get("dhcp_server", False)))
+            self.dhcp_server.setToolTip("Disable when sharing a network with BlueOS or another DHCP server")
+            form.addRow(self.dhcp_server)
+            self.error = QtWidgets.QLabel()
+            self.error.setStyleSheet(f"color: {theme.CORAL}")
+            self.error.setWordWrap(True)
+            self.error.setVisible(False)
+            form.addRow(self.error)
+            note = QtWidgets.QLabel(
+                "Record the new IP before saving. Changes take effect after power-cycling the sonar "
+                "(leave power off for at least 10 seconds, then wait ~45 s to boot)."
+            )
+            note.setWordWrap(True)
+            form.addRow(note)
+            row = QtWidgets.QHBoxLayout()
+            self.btn_factory = QtWidgets.QPushButton("Revert to factory (192.168.1.45)")
+            theme.set_role(self.btn_factory, "danger")
+            self.btn_factory.clicked.connect(self._factory_clicked)
+            box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+            btn_save = box.button(QtWidgets.QDialogButtonBox.Save)
+            btn_save.setText("Save to sonar")
+            theme.set_role(btn_save, "primary")
+            box.accepted.connect(self._save_clicked)
+            box.rejected.connect(self.reject)
+            row.addWidget(self.btn_factory)
+            row.addStretch(1)
+            row.addWidget(box)
+            form.addRow(row)
+            self._mode_changed()
+
+        def _mode_changed(self, *_):
+            dhcp = bool(self.mode.currentData())
+            for w in (self.ip, self.mask, self.gateway):
+                w.setEnabled(not dhcp)
+            if dhcp:
+                self.dhcp_server.setChecked(False)
+            self.dhcp_server.setEnabled(not dhcp)
+
+        def values(self):
+            dhcp = bool(self.mode.currentData())
+            return dict(
+                ip=self.ip.text().strip(),
+                mask=self.mask.text().strip(),
+                gateway=self.gateway.text().strip(),
+                dhcp_client=dhcp,
+                dhcp_server=False if dhcp else self.dhcp_server.isChecked(),
+            )
+
+        def _save_clicked(self):
+            from .net import NetworkSettings, validate_network_settings
+            try:
+                validate_network_settings(NetworkSettings.from_dict(self.values()))
+            except ValueError as e:
+                self.error.setText(str(e))
+                self.error.setVisible(True)
+                return
+            self.error.setVisible(False)
+            self.action = "save"
+            self.accept()
+
+        def _factory_clicked(self):
+            self.action = "factory"
+            self.accept()
+
     class MainWindow(QtWidgets.QMainWindow):
         def __init__(self, service, settings):
             super().__init__()
@@ -448,12 +536,16 @@ def build(service=None, settings=None):
             row.addWidget(self.btn_connect_ip)
             self.btn_open = W.QPushButton("Open recording…")
             self.btn_open.clicked.connect(self.open_file)
+            self.btn_sonar_net = W.QPushButton("Sonar IP settings…")
+            self.btn_sonar_net.setToolTip("View or change the connected P900/M900 sonar's IPv4 settings")
+            self.btn_sonar_net.clicked.connect(self.configure_sonar_network)
             self.btn_disconnect = W.QPushButton("Disconnect")
             self.btn_disconnect.clicked.connect(self.disconnect)
             for w in (self.btn_discover, self.found, self.btn_connect_sel):
                 lay.addWidget(w)
             lay.addLayout(row)
             lay.addWidget(self.btn_open)
+            lay.addWidget(self.btn_sonar_net)
             lay.addWidget(self.btn_disconnect)
             col.addWidget(g)
 
@@ -709,6 +801,7 @@ def build(service=None, settings=None):
             live = bool(on and self.info and self.info["live"])
             for w in (self.range_slider, self.range_start, self.range_stop, self.gain, self.tvg):
                 w.setEnabled(live)
+            self.btn_sonar_net.setEnabled(bool(live and self.info.get("supports_network")))
             self.playback.setVisible(bool(on and self.info and not self.info["live"]))
             self.act_export.setEnabled(bool(on and self.info and not self.info["live"]))
             if not on:
@@ -757,6 +850,86 @@ def build(service=None, settings=None):
             QtWidgets.QApplication.restoreOverrideCursor()
             self.statusBar().showMessage(msg, 10000)
             return msg
+
+        def apply_sonar_network(self, **kwargs):
+            """Applies new IPv4 settings to the connected P900/M900 sonar and updates the IP box."""
+            r = self._call(self.c.set_sonar_network, **kwargs)
+            if not r:
+                return None
+            net_cfg = r.get("network") or {}
+            if not net_cfg.get("dhcp_client") and net_cfg.get("ip"):
+                self.ip.setText(net_cfg["ip"])
+                self.settings.setValue("last_ip", net_cfg["ip"])
+            mode = "DHCP client" if net_cfg.get("dhcp_client") else f"{net_cfg.get('ip')}/{net_cfg.get('mask')}"
+            self.statusBar().showMessage(f"Sonar IP saved ({mode}) — power-cycle sonar (>= 10 s off) to apply", 15000)
+            return r
+
+        def revert_sonar_factory(self):
+            """Reverts the connected P900/M900 sonar to factory settings (192.168.1.45)."""
+            r = self._call(self.c.revert_factory)
+            if not r:
+                return None
+            self.ip.setText("192.168.1.45")
+            self.settings.setValue("last_ip", "192.168.1.45")
+            self.statusBar().showMessage("Sonar reverted to factory defaults (192.168.1.45) — power-cycle (>= 10 s off)", 15000)
+            return r
+
+        def configure_sonar_network(self):
+            if not self.info or not self.info.get("supports_network"):
+                return None
+            cur = self._call(self.c.sonar_network)
+            if cur is None:
+                return None
+            label = f"{self.info.get('model', 'sonar')} ({self.info.get('serial', '')})"
+            dlg = SonarNetworkDialog(self, cur, label)
+            if dlg.exec() != QtWidgets.QDialog.Accepted:
+                return None
+            if dlg.action == "factory":
+                ans = QtWidgets.QMessageBox.question(
+                    self, "Revert to factory settings",
+                    "Revert all sonar settings to factory defaults (IP 192.168.1.45)?\n\n"
+                    "The change takes effect after power-cycling the sonar (leave power off >= 10 s).",
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
+                    QtWidgets.QMessageBox.Cancel,
+                )
+                if ans != QtWidgets.QMessageBox.Yes:
+                    return None
+                r = self.revert_sonar_factory()
+                if r:
+                    QtWidgets.QMessageBox.information(
+                        self, "opensonar",
+                        "Factory defaults committed (IP 192.168.1.45).\n\n"
+                        "Power-cycle the sonar (leave power off for at least 10 seconds, then wait ~45 s to boot).",
+                    )
+                return r
+            vals = dlg.values()
+            summary = ("DHCP client" if vals["dhcp_client"]
+                       else f"IP {vals['ip']}  /  mask {vals['mask']}"
+                            + (f"  /  gateway {vals['gateway']}" if vals["gateway"] else "")
+                            + f"  (DHCP server {'on' if vals['dhcp_server'] else 'off'})")
+            ans = QtWidgets.QMessageBox.question(
+                self, "Save sonar IP settings",
+                f"Write these network settings to the sonar?\n\n{summary}\n\n"
+                "Make sure you recorded the new IP. The change takes effect after power-cycling "
+                "the sonar (leave power off >= 10 s).",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
+                QtWidgets.QMessageBox.Cancel,
+            )
+            if ans != QtWidgets.QMessageBox.Yes:
+                return None
+            r = self.apply_sonar_network(**vals)
+            if r:
+                net_cfg = r.get("network") or vals
+                confirmed = ("DHCP client" if net_cfg.get("dhcp_client")
+                             else f"IP: {net_cfg.get('ip')}\nSubnet mask: {net_cfg.get('mask')}\n"
+                                  f"Gateway: {net_cfg.get('gateway') or '(none)'}\n"
+                                  f"DHCP server: {'enabled' if net_cfg.get('dhcp_server') else 'disabled'}")
+                QtWidgets.QMessageBox.information(
+                    self, "opensonar",
+                    f"Network settings saved and verified on the sonar:\n\n{confirmed}\n\n"
+                    "Power-cycle the sonar (leave power off for at least 10 seconds, then wait ~45 s to boot).",
+                )
+            return r
 
         def connect_selected(self):
             r = self.found.currentRow()

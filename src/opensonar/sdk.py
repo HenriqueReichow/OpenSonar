@@ -180,6 +180,15 @@ class Sonar:
     def close(self):
         pass
 
+    def network_settings(self):
+        raise ApiError("network settings are only available on live P900/M900 sonars")
+
+    def set_network_settings(self, **kwargs):
+        raise ApiError("network settings are only available on live P900/M900 sonars")
+
+    def revert_factory_settings(self, verify=True):
+        raise ApiError("factory reset is only available on live P900/M900 sonars")
+
     def __enter__(self):
         return self
 
@@ -254,6 +263,18 @@ class LiveSonar(Sonar):
                 self._net.adjust_gain(head, value)
             elif what == "tvg":
                 self._net.adjust_tvg(head, value)
+
+    def network_settings(self):
+        with self._lock:
+            return self._net.network_settings()
+
+    def set_network_settings(self, **kwargs):
+        with self._lock:
+            return self._net.set_network_settings(**kwargs)
+
+    def revert_factory_settings(self, verify=True):
+        with self._lock:
+            return self._net.revert_factory_settings(verify=verify)
 
     def close(self):
         self._net.close()
@@ -426,6 +447,18 @@ class LiveArisSonar(Sonar):
                 self._net.adjust_gain(value)
             else:
                 raise ApiError(f"{what} cannot be adjusted on this sonar")
+
+    def network_settings(self):
+        with self._lock:
+            return self._net.network_settings()
+
+    def set_network_settings(self, **kwargs):
+        with self._lock:
+            return self._net.set_network_settings(**kwargs)
+
+    def revert_factory_settings(self, verify=True):
+        with self._lock:
+            return self._net.revert_factory_settings(verify=verify)
 
     def close(self):
         self._net.close()

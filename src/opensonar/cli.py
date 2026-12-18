@@ -4,6 +4,7 @@ opensonar export FILE.son|.aris|.ddf|.oculus|.glf DIR/ [--format png|tiff|npz] [
 opensonar live IP|FILE.son [--head N] [--range [START] STOP] [--gain G] [--tvg T] [--npz DIR] [--record FILE.son] [--pings N]
 opensonar record IP|FILE OUT [--head N ...] [--range [START] STOP] [--split MIN] [--duration S] [--pings N]
 opensonar discover
+opensonar ip IP[:PORT] [--set NEW_IP] [--mask MASK] [--gateway GW] [--dhcp] [--dhcp-server on|off] [--factory-reset]
 opensonar server | gui [--host IP] | web | ctl ...   (docs/SERVER.md, docs/EMBEDDED.md)
 """
 import argparse
@@ -208,9 +209,47 @@ def record(source, out_base, heads=(0,), range_=None, gain=None, tvg=None, split
 
 CTL_USAGE = """commands:
   status | heads | discover [TIMEOUT] | connect [IP|FILE.son] | disconnect
-  range HEAD [START] STOP | gain HEAD G | tvg HEAD T
+  sonar_network | range HEAD [START] STOP | gain HEAD G | tvg HEAD T
   start [HEAD ...] [image] | stop | record FILE.son | stop_record | mark [TEXT ...]
   seek PING | step [DELTA] (files) | quit"""
+
+
+def sonar_ip(source, *, ip=None, mask=None, gateway=None, dhcp=False, dhcp_server=None,
+             multicast=None, factory_reset=False, out=print):
+    """Reads or updates a P900/M900 sonar's stored IPv4 configuration (takes effect after >= 10 s power cycle)."""
+    from .net import NetSonar
+    if factory_reset and any(v is not None for v in (ip, mask, gateway, dhcp_server, multicast)) or (factory_reset and dhcp):
+        raise ValueError("--factory-reset cannot be combined with other IP options")
+    if dhcp and ip is not None:
+        raise ValueError("--dhcp cannot be combined with --set")
+    with NetSonar(source, sync_clock=False) as s:
+        if factory_reset:
+            ns = s.revert_factory_settings()
+            out("reverted to factory defaults (192.168.1.45)")
+            if ns is not None:
+                out(f"  ip={ns.ip} mask={ns.mask} gateway={ns.gateway!r} "
+                    f"dhcp_client={ns.dhcp_client} dhcp_server={ns.dhcp_server}")
+            out("power-cycle the sonar (leave power off for >= 10 s) to apply")
+            return ns
+        changing = dhcp or any(v is not None for v in (ip, mask, gateway, dhcp_server, multicast))
+        if not changing:
+            ns = s.network_settings()
+            mode = "DHCP client" if ns.dhcp_client else "static"
+            out(f"{s.name or 'sonar'} (serial {s.serial}) network: {mode}")
+            out(f"  ip={ns.ip}  mask={ns.mask}  gateway={ns.gateway or '-'}")
+            out(f"  dhcp_server={'on' if ns.dhcp_server else 'off'}"
+                + (f"  multicast={ns.multicast}" if ns.multicast else ""))
+            return ns
+        ns = s.set_network_settings(
+            ip=ip, mask=mask, gateway=gateway,
+            dhcp_client=True if dhcp else (False if ip is not None else None),
+            dhcp_server=dhcp_server, multicast=multicast,
+        )
+        mode = "DHCP client" if ns.dhcp_client else "static"
+        out(f"saved to sonar ({mode}): ip={ns.ip}  mask={ns.mask}  gateway={ns.gateway or '-'}  "
+            f"dhcp_server={'on' if ns.dhcp_server else 'off'}")
+        out("power-cycle the sonar (leave power off for >= 10 s) to apply")
+        return ns
 
 
 def _is_local_addr(address):
@@ -248,7 +287,7 @@ def ctl(address, words, out=print):
         args = {"index": int(a[0])}
     elif cmd == "step" and len(a) <= 1:
         args = {"delta": int(a[0]) if a else 1}
-    elif cmd in ("status", "heads", "disconnect", "stop", "stop_record", "quit") and not a:
+    elif cmd in ("status", "heads", "sonar_network", "disconnect", "stop", "stop_record", "quit") and not a:
         args = {}
     else:
         raise ValueError(f"bad command: {' '.join(words)}\n" + CTL_USAGE)
@@ -296,6 +335,17 @@ def main(argv=None):
     rc.add_argument("--system-type", type=int, help=".aris family: system type, when no beacon is heard")
     ds = sub.add_parser("discover", help="look for sonars on the network (multicast 224.192.45.34)")
     ds.add_argument("--timeout", type=float, default=2.0, help="seconds to wait (default: 2)")
+    ip_cmd = sub.add_parser("ip", help="read or change a P900/M900 sonar's IPv4 settings (applies after power cycle)")
+    ip_cmd.add_argument("source", help="current sonar IP (or ip:port)")
+    ip_cmd.add_argument("--set", dest="new_ip", metavar="IP", help="new static IPv4 address (e.g. 192.168.2.45)")
+    ip_cmd.add_argument("--mask", metavar="MASK", help="IPv4 subnet mask (default: keep current, e.g. 255.255.255.0)")
+    ip_cmd.add_argument("--gateway", metavar="GW", help="IPv4 gateway (use '' to clear)")
+    ip_cmd.add_argument("--dhcp", action="store_true", help="switch sonar to DHCP client mode")
+    ip_cmd.add_argument("--dhcp-server", choices=("on", "off"),
+                        help="enable/disable the sonar's built-in DHCP server (use 'off' on shared ROV/BlueOS networks)")
+    ip_cmd.add_argument("--multicast", metavar="IP", help="IPv4 multicast address (use '' to clear)")
+    ip_cmd.add_argument("--factory-reset", action="store_true",
+                        help="revert all sonar user settings to factory defaults (192.168.1.45)")
     sv = sub.add_parser("server", help="service: owns the sonar, records, publishes pings over ZeroMQ (docs/SERVER.md)")
     sv.add_argument("source", nargs="?", help="connect right away to this IP (ip:port) or .son; default: wait for `connect`")
     sv.add_argument("--bind", default="127.0.0.1", help="interface to listen on (default: 127.0.0.1; 0.0.0.0 = all)")
@@ -348,6 +398,11 @@ def main(argv=None):
                 ap.error("--range takes 1 or 2 values")
             record(args.source, args.out, args.head or [0], args.range, args.gain, args.tvg, args.split,
                    args.duration, args.pings, args.aris, args.system_type)
+        elif args.command == "ip":
+            ds_val = None if args.dhcp_server is None else (args.dhcp_server == "on")
+            sonar_ip(args.source, ip=args.new_ip, mask=args.mask, gateway=args.gateway,
+                     dhcp=args.dhcp, dhcp_server=ds_val, multicast=args.multicast,
+                     factory_reset=args.factory_reset)
         elif args.command == "discover":
             from .net import discover
             found = discover(args.timeout)
