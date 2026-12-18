@@ -235,7 +235,7 @@ class TestNetworkSettings(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 net.validate_network_settings(bad)
 
-    def test_xml_serialization_matches_sdk(self):
+    def test_xml_serialization(self):
         el = net.network_to_xml(net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.0", gateway="192.168.2.1",
                                                     dhcp_client=False, dhcp_server=False))
         parsed = net.network_from_xml(el)

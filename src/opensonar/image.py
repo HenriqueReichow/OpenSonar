@@ -18,7 +18,7 @@ import numpy as np
 
 N_BEAMS = 128
 
-# Image resolution policies (bvt_head.h BVTImageRes)
+# Image resolution policies
 RES_OFF, RES_LOW, RES_MEDIUM, RES_HIGH, RES_AUTO = "off", "low", "medium", "high", "auto"
 _RES_POLICY_HOP = {
     "auto": None, 4: None,
@@ -31,7 +31,7 @@ _RES_POLICY_HOP = {
 
 @dataclass
 class RangeProfile:
-    """1D range-vs-bearing contour extracted from a ping (BVTRangeProfile parity)."""
+    """1D range-vs-bearing contour extracted from a ping."""
     ranges: np.ndarray            # float32 (N,), metres; NaN where no echo exceeded threshold
     bearings: np.ndarray          # float32 (N,), degrees (+ clockwise viewed from above)
     intensities: np.ndarray       # uint16 (N,), 0 where invalid

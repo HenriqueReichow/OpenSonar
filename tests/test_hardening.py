@@ -138,13 +138,13 @@ class TestQueuesAndClient(unittest.TestCase):
             sub = Subscriber(f"tcp://127.0.0.1:{srv.pub_port}")
             time.sleep(0.3)
             c.start([0], image=False, speed=4.0)                 # ~75 pings/s, the file lasts ~10 s
-            time.sleep(3)                                        # the subscriber does not read meanwhile
+            time.sleep(6)                                        # the subscriber does not read meanwhile
             published = c.status()["published"]
             waiting = 0
             while (seq := sub.recv(timeout=5).meta["seq"]) < published:   # what was held for it
                 waiting += 1
-            self.assertGreater(published, 150)
-            self.assertLess(waiting, published / 2)             # bounded queues, not every ping since start
+            self.assertGreater(published, 300)
+            self.assertLess(waiting, published / 3)             # bounded queues, not every ping since start
             c.stop()
             sub.close()
             c.close()

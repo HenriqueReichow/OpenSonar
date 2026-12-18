@@ -1,8 +1,9 @@
-"""Tests for SDK-parity features: status/temperature, sound speed/fluid type, ping interval,
+"""Sonar controls and imaging options: status/temperature, sound speed/fluid type, ping interval,
 external hardware trigger, RangeProfile, and image resolution/sizing/threshold/sound-speed overrides.
 
 Runs entirely without local .son sample files.
 """
+import importlib.util
 import os
 import socket
 import struct
@@ -13,6 +14,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import pytest
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -162,7 +164,7 @@ def _start_mock_sonar(external_trigger=True, temperature=31.5):
     return port, state, close
 
 
-class TestDriverParity(unittest.TestCase):
+class TestDriver(unittest.TestCase):
     def test_status_xml_parsing(self):
         el = ET.fromstring('<Status><temp internal="34.5"/><hw_trig enabled="1"><input delay="15"/></hw_trig></Status>')
         st = net.status_from_xml(el)
@@ -219,7 +221,7 @@ class TestDriverParity(unittest.TestCase):
                 s.enable_external_trigger(10)
 
 
-class TestImagingParity(unittest.TestCase):
+class TestImaging(unittest.TestCase):
     def test_resolution_policy_and_range_resolution(self):
         cfg, ping = _synthetic_head_and_ping()
         img_hi, geo_hi = image.rtheta(cfg, ping, res_policy="high")
@@ -290,7 +292,7 @@ class TestImagingParity(unittest.TestCase):
         self.assertTrue(rp.valid.any())
 
 
-class TestServerClientGuiParity(unittest.TestCase):
+class TestServerClientGui(unittest.TestCase):
     def test_server_and_client_commands(self):
         try:
             import zmq  # noqa: F401
@@ -335,6 +337,7 @@ class TestServerClientGuiParity(unittest.TestCase):
             c.stop()
 
 
+@pytest.mark.skipif(importlib.util.find_spec("pytestqt") is None, reason="no pytest-qt")
 def test_gui_controls_and_profile_overlay(qtbot):
     import pytest
     pytest.importorskip("zmq")

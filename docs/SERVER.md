@@ -57,6 +57,10 @@ A REQ socket must receive the reply before sending the next request.
 | `stop_record` | — | `path`, `pings` (number recorded), `bytes`, `marks`, `events` (CSV path or null), `formats`, `images` (pings written as images), `error` — waits until the queued images are written |
 | `quit` | — | — (the service exits) |
 
+Sonar settings (P900/M900): `sonar_network`, `set_sonar_network`, `revert_factory`, `sound_speed`,
+`ping_interval`, `trigger`, `sonar_status`, `range_profile`, and the image options of `image`:
+[`SONAR_SETTINGS.md`](SONAR_SETTINGS.md).
+
 - `range`, `gain` and `tvg` only work live. On a file they return an error; `.aris` sonars have no `tvg`.
 - Pings of the `.aris` and `.ddf` families are frames: their message has no signal parts (`signals` and
   `signals_q` are empty), and `bins`, `beams`, `res`, `bin_near`, `bin_far` describe the frame grid.

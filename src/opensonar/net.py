@@ -43,14 +43,14 @@ COMMIT_FACTORY = 2           # SettingsCommit mode: revert all user settings to 
 
 ORIENTATION = {"RIGHT": 0, "LEFT": 1, "RIGHTALT": 0x10, "LEFTALT": 0x11}
 
-# Fluid types (bvt_head.h BVTFluidType) and their nominal sound speeds (m/s)
+# Fluid types and their nominal sound speeds (m/s)
 FLUID_SALTWATER, FLUID_FRESHWATER, FLUID_OTHER = 0, 1, 2
 FLUID_SOUND_SPEED = {
     FLUID_SALTWATER: 1540, "saltwater": 1540, "salt": 1540,
     FLUID_FRESHWATER: 1480, "freshwater": 1480, "fresh": 1480,
 }
 
-# Hardware trigger output events (bvt_sonar.h BVTTriggerOutputEvent)
+# Hardware trigger output events
 TRIGGER_START_TX, TRIGGER_END_TX, TRIGGER_END_ACQ = 0, 1, 2
 TRIGGER_EVENTS = {
     0: 0, "start_tx": 0, "start_of_transmit": 0,
@@ -227,7 +227,7 @@ def validate_network_settings(ns):
 
 
 def network_to_xml(ns):
-    """NetworkSettings → <Sonar><network>…</network></Sonar> matching the official SDK wire format."""
+    """NetworkSettings → <Sonar><network>…</network></Sonar> as the sonar accepts it (docs/PROTOCOL.md §4.5)."""
     validate_network_settings(ns)
     sonar = ET.Element("Sonar")
     net_el = ET.SubElement(sonar, "network")

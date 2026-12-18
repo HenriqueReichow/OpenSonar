@@ -3,6 +3,7 @@ TCP-1149 fallback when UDP is blocked, non-sonar filtering, connected-sonar rete
 
 Runs entirely without local .son sample files or real hardware.
 """
+import importlib.util
 import os
 import socket
 import struct
@@ -14,6 +15,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 import numpy as np
+import pytest
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -205,6 +207,7 @@ class TestReliableDiscovery(unittest.TestCase):
             self.assertTrue(mine and mine[0].get("Connected") is True, found2)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("pytestqt") is None, reason="no pytest-qt")
 def test_gui_discover_uses_ip_hint_and_shows_connected(qtbot):
     import pytest
     pytest.importorskip("zmq")
