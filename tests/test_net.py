@@ -103,6 +103,175 @@ class TestMessages(unittest.TestCase):
             net.NetSonar(f"127.0.0.1:{port}")
 
 
+def _start_mock_sonar():
+    """Minimal TCP sonar server implementing SettingsReq/Update/Commit/TimeReq (no .son file required)."""
+    state = {
+        "ip": "192.168.1.45", "mask": "255.255.255.0", "gateway": "",
+        "dhcp_client": False, "dhcp_server": True, "multicast": "", "multicast_port": 0,
+        "commits": [],
+    }
+    pulse = np.zeros(8, ">f4").tobytes()
+    norm = np.ones(4, ">f4").tobytes()
+
+    def build_network(parent):
+        n = ET.SubElement(parent, "network")
+        ET.SubElement(n, "ipv4", addr=state["ip"], mask=state["mask"], gateway=state["gateway"])
+        ET.SubElement(n, "dhcpserver", enabled="true" if state["dhcp_server"] else "false")
+        ET.SubElement(n, "dhcpclient", enabled="true" if state["dhcp_client"] else "false")
+        if state["multicast"]:
+            ET.SubElement(n, "multicast", addr=state["multicast"], port=str(state["multicast_port"]))
+
+    def build_full():
+        sonar = ET.Element("Sonar", Type="291", SerialNumber="2058")
+        ET.SubElement(sonar, "Name").text = "P900-130"
+        ET.SubElement(sonar, "Revision", Firmware="6262", FPGA="0")
+        build_network(sonar)
+        h = ET.SubElement(sonar, "Head", id="0", Enabled="1", CenterFreq="900000", RxSampFreq="1200000",
+                          TxSampFreq="24000000", ElementSpacing="0.00089", MaxRange="100", MinRange="0.62",
+                          HeadType="4")
+        ET.SubElement(h, "Name").text = "P900-130"
+        ET.SubElement(h, "Settings", WindowStart="1.0", WindowStop="10.0", Gain="10.0", TVG="0.25", SoundSpeed="1500")
+        ET.SubElement(h, "Pulse", StartFreq="600000", StopFreq="300000", TBW="1.0", Samples="4", Attachment="0")
+        ET.SubElement(h, "Normalization", Len="4", Attachment="1")
+        ET.SubElement(h, "Transducer", id="0", HighFreq="1200000", LowFreq="600000", Orientation="RIGHT")
+        return sonar
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+    srv.settimeout(0.2)
+
+    def handle_client(conn):
+        buf = b""
+        try:
+            while not stop.is_set():
+                d = conn.recv(65536)
+                if not d:
+                    break
+                buf += d
+                while len(buf) >= 4:
+                    size = struct.unpack_from(">I", buf)[0]
+                    if len(buf) < size:
+                        break
+                    msg, buf = buf[:size], buf[size:]
+                    _, _, kind, ident = net.read_header(msg)
+                    body = msg[14:]
+                    if kind == net.SETTINGS_REQ:
+                        mask = struct.unpack_from(">I", body)[0]
+                        if mask == net.MASK_NETWORK:
+                            root = ET.Element("Sonar")
+                            build_network(root)
+                            conn.sendall(net.xml_message(net.SETTINGS_UPDATE, root, (), ident))
+                        else:
+                            conn.sendall(net.xml_message(net.SETTINGS_UPDATE, build_full(), (pulse, norm), ident))
+                    elif kind == net.SETTINGS_UPDATE:
+                        root, _ = net.read_xml(body)
+                        n = root.find("network")
+                        if n is not None:
+                            ipv4 = n.find("ipv4")
+                            if ipv4 is not None:
+                                state["ip"] = ipv4.get("addr", state["ip"])
+                                state["mask"] = ipv4.get("mask", state["mask"])
+                                state["gateway"] = ipv4.get("gateway", state["gateway"])
+                            ds = n.find("dhcpserver")
+                            if ds is not None:
+                                state["dhcp_server"] = ds.get("enabled", "").lower() == "true"
+                            dc = n.find("dhcpclient")
+                            if dc is not None:
+                                state["dhcp_client"] = dc.get("enabled", "").lower() == "true"
+                                if state["dhcp_client"]:
+                                    state["dhcp_server"] = False
+                            mc = n.find("multicast")
+                            if mc is not None:
+                                state["multicast"] = mc.get("addr", "")
+                                state["multicast_port"] = int(mc.get("port", "0"))
+                    elif kind == net.SETTINGS_COMMIT:
+                        mode = struct.unpack_from(">I", body)[0]
+                        state["commits"].append(mode)
+                        if mode == net.COMMIT_FACTORY:
+                            state.update(ip="192.168.1.45", mask="255.255.255.0", gateway="",
+                                         dhcp_client=False, dhcp_server=True, multicast="", multicast_port=0)
+                    elif kind == net.TIME_REQ:
+                        conn.sendall(net.message(net.TIME_RES, body[:6] + body[:6], ident))
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def accept_loop():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept_loop, daemon=True).start()
+
+    def close():
+        stop.set()
+        srv.close()
+
+    return port, state, close
+
+
+class TestNetworkSettings(unittest.TestCase):
+    def test_validation_rejects_bad_configs(self):
+        for bad in (
+            net.NetworkSettings(ip="999.1.1.1", mask="255.255.255.0"),
+            net.NetworkSettings(ip="0.0.0.0", mask="255.255.255.0"),
+            net.NetworkSettings(ip="224.0.0.1", mask="255.255.255.0"),
+            net.NetworkSettings(ip="192.168.2.45", mask="255.0.255.0"),
+            net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.255"),
+            net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.0", gateway="not-an-ip"),
+            net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.0", dhcp_client=True, dhcp_server=True),
+            net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.0", multicast="192.168.2.1"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                net.validate_network_settings(bad)
+
+    def test_xml_serialization_matches_sdk(self):
+        el = net.network_to_xml(net.NetworkSettings(ip="192.168.2.45", mask="255.255.255.0", gateway="192.168.2.1",
+                                                    dhcp_client=False, dhcp_server=False))
+        parsed = net.network_from_xml(el)
+        self.assertEqual((parsed.ip, parsed.mask, parsed.gateway, parsed.dhcp_client, parsed.dhcp_server),
+                         ("192.168.2.45", "255.255.255.0", "192.168.2.1", False, False))
+        dhcp_el = net.network_to_xml(net.NetworkSettings(dhcp_client=True, dhcp_server=False))
+        self.assertIsNone(dhcp_el.find("network/ipv4"))
+        self.assertEqual(dhcp_el.find("network/dhcpclient").get("enabled"), "true")
+
+    def test_round_trip_driver_sdk_server_and_cli(self):
+        from opensonar import cli, sdk
+        port, state, close = _start_mock_sonar()
+        self.addCleanup(close)
+        with net.NetSonar(f"127.0.0.1:{port}", sync_clock=False) as s:
+            self.assertEqual(s.network.ip, "192.168.1.45")
+            self.assertTrue(s.network.dhcp_server)
+            updated = s.set_network_settings(ip="192.168.2.45", mask="255.255.255.0", dhcp_server=False)
+            self.assertEqual((updated.ip, updated.mask, updated.dhcp_server, updated.dhcp_client),
+                             ("192.168.2.45", "255.255.255.0", False, False))
+            self.assertEqual(state["commits"], [net.COMMIT_SAVE])
+            dhcp = s.set_network_settings(dhcp_client=True)
+            self.assertTrue(dhcp.dhcp_client)
+            self.assertFalse(dhcp.dhcp_server)
+            reverted = s.revert_factory_settings()
+            self.assertEqual((reverted.ip, reverted.dhcp_client, reverted.dhcp_server), ("192.168.1.45", False, True))
+            self.assertEqual(state["commits"][-1], net.COMMIT_FACTORY)
+        # CLI read + set + factory reset
+        lines = []
+        cli.sonar_ip(f"127.0.0.1:{port}", ip="192.168.2.45", dhcp_server=False, out=lines.append)
+        self.assertTrue(any("192.168.2.45" in ln for ln in lines))
+        # SDK LiveSonar wrapper
+        with sdk.open(f"127.0.0.1:{port}", sync_clock=False) as s:
+            self.assertEqual(s.network_settings().ip, "192.168.2.45")
+            self.assertEqual(s.revert_factory_settings().ip, "192.168.1.45")
+
+
 def _emulator(path, **kw):
     from sonar_emulator import Emulator
     emu = Emulator(path, **kw)

@@ -8,7 +8,10 @@ produces, so `opensonar.image` renders them unchanged.
         s.adjust_range(0, 1.0, 20.0)
         img, geo = image.xy(s.heads[0], s.ping(0))
 """
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+from dataclasses import dataclass, field
+import ipaddress
 import select
 import socket
 import struct
@@ -29,16 +32,214 @@ MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 ECHO_REQ, ECHO_RES, SETTINGS_REQ, SETTINGS_UPDATE = 1, 2, 3, 4
 DISCOVERY_REQ, DISCOVERY_RES, SETTINGS_COMMIT, TIME_REQ, TIME_RES = 5, 6, 7, 8, 9
 STATUS_REQ, STATUS_RES, PING_REQ, PING_RES = 0x10, 0x11, 0x30, 0x31
+ENABLE_TRIGGER, DISABLE_TRIGGER, ENABLE_TRIGGER_OUTPUT = 0x20, 0x21, 0x22
 
 MASK_ALL = 0x2F              # sonar attributes, heads, pulse, normalization, network
+MASK_NETWORK = 0x20          # network configuration only (<network>)
 ALL_HEADS = 0xFF
 PING_FLAGS = 0x21            # ping request flags (PROTOCOL.md §4.3)
+COMMIT_SAVE = 0              # SettingsCommit mode: persist current settings to non-volatile memory
+COMMIT_FACTORY = 2           # SettingsCommit mode: revert all user settings to factory defaults (192.168.1.45)
 
 ORIENTATION = {"RIGHT": 0, "LEFT": 1, "RIGHTALT": 0x10, "LEFTALT": 0x11}
+
+# Fluid types (bvt_head.h BVTFluidType) and their nominal sound speeds (m/s)
+FLUID_SALTWATER, FLUID_FRESHWATER, FLUID_OTHER = 0, 1, 2
+FLUID_SOUND_SPEED = {
+    FLUID_SALTWATER: 1540, "saltwater": 1540, "salt": 1540,
+    FLUID_FRESHWATER: 1480, "freshwater": 1480, "fresh": 1480,
+}
+
+# Hardware trigger output events (bvt_sonar.h BVTTriggerOutputEvent)
+TRIGGER_START_TX, TRIGGER_END_TX, TRIGGER_END_ACQ = 0, 1, 2
+TRIGGER_EVENTS = {
+    0: 0, "start_tx": 0, "start_of_transmit": 0,
+    1: 1, "end_tx": 1, "end_of_transmit": 1,
+    2: 2, "end_acq": 2, "end_of_acquisition": 2,
+}
+TRIGGER_EVENT_NAMES = {0: "start_tx", 1: "end_tx", 2: "end_acq"}
+MAX_TRIGGER_DELAY_MS = 100
 
 
 class NetError(OpenSonarError):
     pass
+
+
+@dataclass
+class HardwareTriggerStatus:
+    """External hardware trigger state reported in <Status><hw_trig>."""
+    enabled: bool = False
+    direction: str = "input"         # "input" or "output"
+    delay_ms: int = 0                # input trigger delay (0..100 ms)
+    output_event: int = 0            # 0=start_tx, 1=end_tx, 2=end_acq
+
+    def to_dict(self):
+        return {
+            "enabled": bool(self.enabled),
+            "direction": self.direction,
+            "delay_ms": int(self.delay_ms),
+            "output_event": int(self.output_event),
+            "output_event_name": TRIGGER_EVENT_NAMES.get(int(self.output_event), str(self.output_event)),
+        }
+
+
+@dataclass
+class SonarStatus:
+    """Telemetry returned by StatusRequest (0x0010) / StatusResponse (0x0011)."""
+    temperature: float | None = None
+    trigger: HardwareTriggerStatus | None = None
+    attributes: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        return {
+            "temperature": None if self.temperature is None else float(self.temperature),
+            "trigger": None if self.trigger is None else self.trigger.to_dict(),
+            "attributes": dict(self.attributes),
+        }
+
+
+def status_from_xml(el):
+    """<Status> → SonarStatus (parses <temp internal="…"/>, <hw_trig enabled="…">, and fallback @temp)."""
+    if el.tag != "Status":
+        raise NetError(f"expected <Status>, got <{el.tag}>")
+    temp = None
+    temp_el = next((c for c in el if c.tag.lower() == "temp"), None)
+    if temp_el is not None and temp_el.get("internal") is not None:
+        temp = float(temp_el.get("internal"))
+    elif el.get("temp") is not None:
+        temp = float(el.get("temp"))
+    elif el.get("Temperature") is not None:
+        temp = float(el.get("Temperature"))
+    trig = None
+    trig_el = next((c for c in el if c.tag.lower() == "hw_trig"), None)
+    if trig_el is not None:
+        en_raw = (trig_el.get("enabled") or "0").strip().lower()
+        enabled = en_raw in ("1", "true", "yes")
+        direction, delay_ms, out_ev = "input", 0, 0
+        for child in trig_el:
+            tag = child.tag.lower()
+            if tag == "input":
+                direction = "input"
+                delay_ms = _i(child, "delay", 0)
+            elif tag == "output":
+                direction = "output"
+                out_ev = _i(child, "event", 0)
+        trig = HardwareTriggerStatus(enabled=enabled, direction=direction, delay_ms=delay_ms, output_event=out_ev)
+    return SonarStatus(temperature=temp, trigger=trig, attributes=dict(el.attrib))
+
+
+@dataclass
+class NetworkSettings:
+    """Sonar IPv4 network configuration (<network> in PROTOCOL.md §5).
+
+    Changes committed to the sonar take effect on its next power cycle (leave power off >= 10 s).
+    """
+    ip: str = ""
+    mask: str = "255.255.255.0"
+    gateway: str = ""
+    dhcp_client: bool = False
+    dhcp_server: bool = False
+    multicast: str = ""
+    multicast_port: int = 0
+
+    def to_dict(self):
+        return {
+            "ip": self.ip,
+            "mask": self.mask,
+            "gateway": self.gateway,
+            "dhcp_client": bool(self.dhcp_client),
+            "dhcp_server": bool(self.dhcp_server),
+            "multicast": self.multicast,
+            "multicast_port": int(self.multicast_port),
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(
+            ip=str(d.get("ip", "") or ""),
+            mask=str(d.get("mask", "255.255.255.0") or "255.255.255.0"),
+            gateway=str(d.get("gateway", "") or ""),
+            dhcp_client=bool(d.get("dhcp_client", False)),
+            dhcp_server=bool(d.get("dhcp_server", False)),
+            multicast=str(d.get("multicast", "") or ""),
+            multicast_port=int(d.get("multicast_port", 0) or 0),
+        )
+
+
+def _bool_attr(el, name, default=False):
+    if el is None:
+        return default
+    v = el.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("true", "1", "yes")
+
+
+def network_from_xml(sonar):
+    """<Sonar>/<network> → NetworkSettings, or None if the element is absent."""
+    net_el = sonar.find("network")
+    if net_el is None:
+        return None
+    ipv4 = net_el.find("ipv4")
+    mc = net_el.find("multicast")
+    return NetworkSettings(
+        ip=(ipv4.get("addr") or "") if ipv4 is not None else "",
+        mask=(ipv4.get("mask") or "255.255.255.0") if ipv4 is not None else "255.255.255.0",
+        gateway=(ipv4.get("gateway") or "") if ipv4 is not None else "",
+        dhcp_client=_bool_attr(net_el.find("dhcpclient"), "enabled", False),
+        dhcp_server=_bool_attr(net_el.find("dhcpserver"), "enabled", False),
+        multicast=(mc.get("addr") or "") if mc is not None else "",
+        multicast_port=_i(mc, "port", 0) if mc is not None else 0,
+    )
+
+
+def validate_network_settings(ns):
+    """Validates IPv4 fields before sending a persistent network update to the sonar."""
+    if ns.dhcp_client and ns.dhcp_server:
+        raise ValueError("DHCP server cannot be enabled when DHCP client mode is selected")
+    if not ns.dhcp_client:
+        try:
+            addr = ipaddress.IPv4Address(ns.ip.strip())
+        except ValueError:
+            raise ValueError(f"invalid IPv4 address: {ns.ip!r}") from None
+        if addr.is_unspecified or addr.is_multicast or addr.is_loopback or str(addr) == "255.255.255.255":
+            raise ValueError(f"unusable static IPv4 address: {addr}")
+        try:
+            net_obj = ipaddress.IPv4Network(f"0.0.0.0/{ns.mask.strip()}", strict=False)
+            if str(net_obj.netmask) != ns.mask.strip() or net_obj.prefixlen in (0, 32):
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"invalid IPv4 subnet mask: {ns.mask!r}") from None
+        if ns.gateway.strip():
+            try:
+                gw = ipaddress.IPv4Address(ns.gateway.strip())
+            except ValueError:
+                raise ValueError(f"invalid IPv4 gateway: {ns.gateway!r}") from None
+            if gw.is_multicast or gw.is_loopback:
+                raise ValueError(f"unusable IPv4 gateway: {gw}")
+    if ns.multicast.strip():
+        try:
+            mc = ipaddress.IPv4Address(ns.multicast.strip())
+        except ValueError:
+            raise ValueError(f"invalid IPv4 multicast address: {ns.multicast!r}") from None
+        if not mc.is_multicast and not mc.is_unspecified:
+            raise ValueError(f"not a multicast IPv4 address: {mc}")
+
+
+def network_to_xml(ns):
+    """NetworkSettings → <Sonar><network>…</network></Sonar> matching the official SDK wire format."""
+    validate_network_settings(ns)
+    sonar = ET.Element("Sonar")
+    net_el = ET.SubElement(sonar, "network")
+    if ns.dhcp_client:
+        ET.SubElement(net_el, "dhcpclient", enabled="true")
+    else:
+        ET.SubElement(net_el, "ipv4", addr=ns.ip.strip(), mask=ns.mask.strip(), gateway=ns.gateway.strip())
+        ET.SubElement(net_el, "dhcpserver", enabled="true" if ns.dhcp_server else "false")
+        ET.SubElement(net_el, "dhcpclient", enabled="false")
+        if ns.multicast.strip():
+            ET.SubElement(net_el, "multicast", addr=ns.multicast.strip(), port=str(int(ns.multicast_port)))
+    return sonar
 
 
 # ---------------------------------------------------------------- messages (§3)
@@ -202,6 +403,7 @@ def head_from_xml(head, attachments):
                      (p[0::2] + 1j * p[1::2]).astype(np.complex64), normalization, raw)
     cfg.window_start = _f(st, "WindowStart", cfg.range_min)
     cfg.window_stop = _f(st, "WindowStop", cfg.range_max)
+    cfg.ping_interval = _i(st, "PingInterval", 0)
     for t in head.findall("Transducer"):
         tr = Transducer(_i(t, "id"), _i(t, "HighFreq"), _i(t, "LowFreq"),
                         ORIENTATION.get((t.get("Orientation") or "RIGHT").upper(), 0))
@@ -263,16 +465,19 @@ def ping_from_xml(el, attachments, head, clock_offset=0.0):
 
 # ---------------------------------------------------------------- discovery (§8)
 
-def _getifaddrs_ipv4():
-    """Enumerates all AF_INET addresses (including secondary IPs) via libc getifaddrs on Linux/macOS."""
+BLUEVIEW_OUI = "00:0c:c6:"
+
+
+def _getifaddrs_ipv4_ifaces():
+    """Enumerates all AF_INET (ip, netmask) pairs (including secondary IPs) via libc getifaddrs."""
     if sys.platform not in ("linux", "darwin"):
-        return set()
+        return []
     libc_name = "libc.so.6" if sys.platform == "linux" else "libc.dylib"
     libc = ctypes.CDLL(libc_name, use_errno=True)
 
     class _Sockaddr(ctypes.Structure):
-        _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_char * 14)] \
-            if sys.platform == "darwin" else [("sa_family", ctypes.c_uint16), ("sa_data", ctypes.c_char * 14)]
+        _fields_ = [("sa_len", ctypes.c_uint8), ("sa_family", ctypes.c_uint8), ("sa_data", ctypes.c_ubyte * 14)] \
+            if sys.platform == "darwin" else [("sa_family", ctypes.c_uint16), ("sa_data", ctypes.c_ubyte * 14)]
 
     class _Ifaddrs(ctypes.Structure):
         pass
@@ -282,24 +487,43 @@ def _getifaddrs_ipv4():
         ("ifa_name", ctypes.c_char_p),
         ("ifa_flags", ctypes.c_uint),
         ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+        ("ifa_netmask", ctypes.POINTER(_Sockaddr)),
     ]
     libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
     libc.freeifaddrs.argtypes = [ctypes.POINTER(_Ifaddrs)]
     head = ctypes.POINTER(_Ifaddrs)()
     if libc.getifaddrs(ctypes.byref(head)) != 0:
-        return set()
-    ips = set()
+        return []
+    out = {}
     try:
         cur = head
         while cur:
             ifa = cur.contents
             if ifa.ifa_addr and ifa.ifa_addr.contents.sa_family == socket.AF_INET:
-                raw = ifa.ifa_addr.contents.sa_data[2:6]
-                ips.add(socket.inet_ntoa(raw))
+                ip = socket.inet_ntoa(bytes(ifa.ifa_addr.contents.sa_data[2:6]))
+                mask = "255.255.255.0"
+                if ifa.ifa_netmask and ifa.ifa_netmask.contents.sa_family == socket.AF_INET:
+                    mask = socket.inet_ntoa(bytes(ifa.ifa_netmask.contents.sa_data[2:6]))
+                out[ip] = mask
             cur = ifa.ifa_next
     finally:
         libc.freeifaddrs(head)
-    return ips
+    return sorted(out.items())
+
+
+def _getifaddrs_ipv4():
+    """Enumerates all AF_INET addresses (including secondary IPs) via libc getifaddrs on Linux/macOS."""
+    return {ip for ip, _ in _getifaddrs_ipv4_ifaces()}
+
+
+def _local_ifaces():
+    """Returns [(ip, netmask), ...] for every local IPv4 address."""
+    ifaces = dict(_getifaddrs_ipv4_ifaces()) if sys.platform in ("linux", "darwin") else {}
+    if not ifaces:
+        for ip in _local_ips():
+            ifaces[ip] = "255.0.0.0" if ip.startswith("127.") else "255.255.255.0"
+    ifaces.setdefault("127.0.0.1", "255.0.0.0")
+    return sorted(ifaces.items())
 
 
 def _local_ips():
@@ -328,27 +552,192 @@ def _local_ips():
     return sorted(ips)
 
 
-def discover(timeout=2.0, port=PORT):
-    """Sends a DiscoveryRequest on every interface → list of dicts (Host, Port, UUID…), one per UUID."""
-    found, socks = {}, []
+def _arp_blueview_ips(arp_path="/proc/net/arp"):
+    """Reads Linux /proc/net/arp for complete entries matching Teledyne BlueView OUI 00:0c:c6."""
+    ips = []
     try:
-        for ip in _local_ips():
+        with open(arp_path, encoding="utf-8", errors="ignore") as f:
+            next(f, None)   # header
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                ip, _hw_type, flags, mac = parts[0], parts[1], parts[2], parts[3].lower()
+                if flags == "0x0" or not mac.startswith(BLUEVIEW_OUI):
+                    continue
+                try:
+                    ipaddress.IPv4Address(ip)
+                    ips.append(ip)
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return ips
+
+
+def _parse_hint(hint, default_port=PORT):
+    text = str(hint or "").strip()
+    if not text:
+        return None
+    p = default_port
+    if text.count(":") == 1:
+        text, p_str = text.rsplit(":", 1)
+        if not p_str.isdigit():
+            return None
+        p = int(p_str)
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return None
+    if addr.is_unspecified or addr.is_multicast:
+        return None
+    return str(addr), p
+
+
+def _local_candidates(ifaces, hints=(), port=PORT, arp_path="/proc/net/arp"):
+    """Collects local candidate (host, port, bind_ip) triples for unicast UDP + TCP fallback.
+
+    Includes:
+    - factory-default .45 on every active local private /24 subnet (e.g. 192.168.1.45, 192.168.2.45)
+    - any BlueView OUI (00:0c:c6) neighbor in /proc/net/arp on a local subnet
+    - explicit caller hints (e.g. GUI's last IP)
+    """
+    local_ips = {ip for ip, _ in ifaces}
+    nets = []
+    for ip, mask in ifaces:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            net_obj = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+        except ValueError:
+            continue
+        if not addr.is_loopback:
+            nets.append((ip, net_obj))
+
+    def bind_for(host_ip):
+        addr = ipaddress.IPv4Address(host_ip)
+        if addr.is_loopback:
+            return None
+        for lip, nobj in nets:
+            if addr in nobj:
+                return lip
+        return None
+
+    seen = {}
+    # 1. Explicit hints
+    for h in hints or ():
+        parsed = _parse_hint(h, port)
+        if parsed is None:
+            continue
+        hip, hp = parsed
+        if hip in local_ips and not ipaddress.IPv4Address(hip).is_loopback:
+            continue
+        seen.setdefault((hip, hp), bind_for(hip))
+
+    # 2. Automatic local-subnet candidates only on the default sonar port
+    if port == PORT:
+        for lip, nobj in nets:
+            if nobj.prefixlen == 24 and ipaddress.IPv4Address(lip).is_private:
+                cand = str(nobj.network_address + 45)
+                if cand != lip:
+                    seen.setdefault((cand, port), lip)
+        for aip in _arp_blueview_ips(arp_path):
+            bip = bind_for(aip)
+            if bip is not None and aip != bip:
+                seen.setdefault((aip, port), bip)
+
+    return [(hip, hp, bip) for (hip, hp), bip in seen.items()]
+
+
+def _tcp_probe_one(host, port, bind_ip, timeout):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        if bind_ip is not None:
+            s.bind((bind_ip, 0))
+        if s.connect_ex((host, port)) == 0:
+            return (host, port)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def _tcp_probe_candidates(candidates, timeout=0.45):
+    if not candidates:
+        return []
+    hits = []
+    with ThreadPoolExecutor(max_workers=min(len(candidates), 12)) as pool:
+        futs = [pool.submit(_tcp_probe_one, h, p, b, timeout) for h, p, b in candidates]
+        for fut in futs:
+            res = fut.result()
+            if res is not None:
+                hits.append(res)
+    return hits
+
+
+def discover(timeout=2.0, port=PORT, hints=(), tcp_fallback=True, retry_interval=0.45):
+    """Discovers P900/M900 sonars on all local interfaces → list of dicts (Host, Port, UUID…).
+
+    Resends DiscoveryRequest bursts every `retry_interval` s via multicast (224.192.45.34),
+    directed subnet broadcast, and unicast to local candidate IPs (.45 on active /24s, BlueView
+    ARP neighbors, and `hints`). If `tcp_fallback` is True, candidates that did not answer UDP
+    receive a fast parallel TCP port check bound to their local interface.
+    """
+    ifaces = _local_ifaces()
+    candidates = _local_candidates(ifaces, hints=hints, port=port)
+    found, seen_endpoints, sock_targets = {}, set(), []
+    socks = []
+    try:
+        for ip, mask in ifaces:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                except OSError:
+                    pass
                 s.bind((ip, 0))
-                s.sendto(udp_envelope(0, message(DISCOVERY_REQ)), (DISCOVERY_GROUP, port))
                 s.setblocking(False)
+                targets = [(DISCOVERY_GROUP, port)]
+                try:
+                    addr = ipaddress.IPv4Address(ip)
+                    if not addr.is_loopback:
+                        net_obj = ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+                        if net_obj.prefixlen < 31:
+                            targets.append((str(net_obj.broadcast_address), port))
+                except ValueError:
+                    pass
+                for hip, hp, bip in candidates:
+                    if bip == ip or (bip is None and ip == "127.0.0.1" and hip.startswith("127.")):
+                        targets.append((hip, hp))
                 socks.append(s)
+                sock_targets.append((s, list(dict.fromkeys(targets))))
             except OSError:
                 s.close()
+
         end = time.monotonic() + max(0.0, float(timeout))
+        step = max(0.1, float(retry_interval))
+        next_send = 0.0
+        counter = 0
         while socks:
+            now = time.monotonic()
+            if now >= next_send:
+                pkt = udp_envelope(counter, message(DISCOVERY_REQ))
+                for s, targets in sock_targets:
+                    for dst in targets:
+                        try:
+                            s.sendto(pkt, dst)
+                        except OSError:
+                            pass
+                counter += 1
+                next_send = now + step
             rem = end - time.monotonic()
             if rem <= 0:
                 break
-            readable, _, _ = select.select(socks, [], [], min(rem, 0.1))
+            wait = min(rem, max(0.02, next_send - time.monotonic()), 0.1)
+            readable, _, _ = select.select(socks, [], [], wait)
             for s in readable:
                 while True:
                     try:
@@ -363,10 +752,23 @@ def discover(timeout=2.0, port=PORT):
                         continue
                     info = dict(el.attrib)
                     info.setdefault("Host", addr[0])
-                    found.setdefault(info.get("UUID") or info["Host"], info)
+                    info.setdefault("Port", str(port))
+                    info.setdefault("Via", "udp")
+                    key = info.get("UUID") or f"{info['Host']}:{info['Port']}"
+                    found.setdefault(key, info)
+                    seen_endpoints.add((info["Host"], int(info["Port"])))
     finally:
         for s in socks:
             s.close()
+
+    if tcp_fallback and candidates:
+        missing = [(h, p, b) for h, p, b in candidates if (h, p) not in seen_endpoints]
+        for h, p in _tcp_probe_candidates(missing, timeout=min(0.45, max(0.15, float(timeout) * 0.25))):
+            key = f"{h}:{p}"
+            if (h, p) not in seen_endpoints:
+                found.setdefault(key, {"Host": h, "Port": str(p), "UUID": "", "Via": "tcp"})
+                seen_endpoints.add((h, p))
+
     return list(found.values())
 
 
@@ -395,8 +797,10 @@ class NetSonar:
         self._error = None
         self.clock_offset = 0.0           # sonar clock − local clock (s)
         self.heads, self.config = [], None
+        self.network = None               # NetworkSettings parsed from <network>, if reported
         self.sonar_type = self.name = self.serial = self.firmware = None
         self.fpga = 0
+        self.external_trigger_present = False
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
         try:
@@ -504,7 +908,10 @@ class NetSonar:
         if sonar.tag != "Sonar":
             raise NetError(f"expected <Sonar>, got <{sonar.tag}>")
         if partial:
+            net_cfg = network_from_xml(sonar)
             with self._lock:
+                if net_cfg is not None:
+                    self.network = net_cfg
                 for head in sonar.findall("Head"):
                     i = _i(head, "id")
                     st = head.find("Settings")
@@ -512,9 +919,11 @@ class NetSonar:
                         self._apply_settings(self.heads[i], st.attrib)
             return
         self.config = sonar
+        self.network = network_from_xml(sonar)
         self.sonar_type = _i(sonar, "Type") if sonar.get("Type") is not None else None
         self.name = sonar.findtext("Name") or ""
         self.serial = sonar.get("SerialNumber")
+        self.external_trigger_present = (sonar.get("ExternalTriggerPresent") or "0").strip().lower() in ("1", "true")
         rev = sonar.find("Revision")
         self.firmware = _i(rev, "Firmware") if rev is not None else None
         self.fpga = _i(rev, "FPGA") if rev is not None else 0
@@ -535,6 +944,8 @@ class NetSonar:
             cfg.tvg_slope = float(attrs["TVG"])
         if "SoundSpeed" in attrs:
             cfg.sound_speed = int(float(attrs["SoundSpeed"]))
+        if "PingInterval" in attrs:
+            cfg.ping_interval = int(float(attrs["PingInterval"]))
 
     def sync_clock(self):
         """TimeRequest: offset = sonar clock − local midpoint; ping times are corrected by it (§4.4)."""
@@ -575,6 +986,131 @@ class NetSonar:
     def adjust_tvg(self, head, tvg):
         self._settings(head, TVG=float(tvg))
         self.heads[head].tvg_slope = float(tvg)
+
+    def adjust_sound_speed(self, head, speed):
+        """Sets the sonar's speed of sound in water (m/s) for `head`."""
+        c = int(round(float(speed)))
+        if not 500 <= c <= 2500:
+            raise ValueError(f"sound speed out of range (500..2500 m/s): {speed}")
+        self._settings(head, SoundSpeed=c)
+        with self._lock:
+            self.heads[head].sound_speed = c
+        return c
+
+    def adjust_fluid_type(self, head, fluid):
+        """Sets sound speed by fluid preset ('saltwater'/0 -> 1540 m/s, 'freshwater'/1 -> 1480 m/s)."""
+        key = fluid.strip().lower() if isinstance(fluid, str) else fluid
+        if key not in FLUID_SOUND_SPEED:
+            raise ValueError(f"unknown fluid type {fluid!r} (use 'saltwater' or 'freshwater')")
+        return self.adjust_sound_speed(head, FLUID_SOUND_SPEED[key])
+
+    def adjust_ping_interval(self, head, milliseconds):
+        """Sets the ping acquisition interval in ms (0 = free-run / on-demand)."""
+        ms = int(round(float(milliseconds)))
+        if ms < 0:
+            raise ValueError(f"ping interval must be >= 0 ms (got {milliseconds})")
+        self._settings(head, PingInterval=ms)
+        with self._lock:
+            self.heads[head].ping_interval = ms
+        return ms
+
+    # --- status & temperature (§3.3) ---
+    def status(self):
+        """StatusRequest (0x0010) → SonarStatus (internal temperature and hardware trigger state)."""
+        kind, body = self.request(STATUS_REQ)
+        if kind != STATUS_RES:
+            raise NetError(f"expected StatusResponse, got type {kind:#x}")
+        el, _ = read_xml(body)
+        return status_from_xml(el)
+
+    def temperature(self):
+        """Internal sonar temperature in °C, or None if the head has no temperature sensor."""
+        return self.status().temperature
+
+    # --- external hardware trigger (0x0020..0x0022) ---
+    def _check_trigger(self, force=False):
+        if not force and not self.external_trigger_present:
+            raise NetError("external hardware trigger is not present on this sonar")
+
+    def enable_external_trigger(self, delay_ms=0, force=False):
+        """Enables hardware trigger input (0x0020) with delay clamped to 0..100 ms."""
+        self._check_trigger(force)
+        delay = max(0, min(int(round(float(delay_ms))), MAX_TRIGGER_DELAY_MS))
+        self.send(ENABLE_TRIGGER, struct.pack(">B", delay))
+        return delay
+
+    def disable_external_trigger(self, force=False):
+        """Disables external hardware trigger (0x0021)."""
+        self._check_trigger(force)
+        self.send(DISABLE_TRIGGER)
+
+    def enable_external_trigger_output(self, event=TRIGGER_START_TX, force=False):
+        """Enables hardware trigger output (0x0022) on start_tx (0), end_tx (1), or end_acq (2)."""
+        self._check_trigger(force)
+        key = event.strip().lower() if isinstance(event, str) else int(event)
+        if key not in TRIGGER_EVENTS:
+            raise ValueError(f"unknown trigger output event {event!r} (use start_tx, end_tx, or end_acq)")
+        ev = TRIGGER_EVENTS[key]
+        self.send(ENABLE_TRIGGER_OUTPUT, struct.pack(">I", ev))
+        return ev
+
+    # --- network configuration (§4.5) ---
+    def network_settings(self):
+        """Requests the sonar's stored <network> configuration (MASK_NETWORK=0x20)."""
+        kind, body = self.request(SETTINGS_REQ, struct.pack(">IB", MASK_NETWORK, ALL_HEADS))
+        if kind != SETTINGS_UPDATE:
+            raise NetError(f"expected SettingsUpdate, got type {kind:#x}")
+        sonar, _ = read_xml(body)
+        if sonar.tag != "Sonar":
+            raise NetError(f"expected <Sonar>, got <{sonar.tag}>")
+        ns = network_from_xml(sonar)
+        if ns is None:
+            raise NetError("the sonar did not report <network> settings")
+        with self._lock:
+            self.network = ns
+        return ns
+
+    def set_network_settings(self, *, ip=None, mask=None, gateway=None, dhcp_client=None,
+                             dhcp_server=None, multicast=None, multicast_port=None, verify=True):
+        """Updates and commits the sonar's IPv4 settings (takes effect after a >= 10 s power cycle).
+
+        Unspecified fields keep their current values on the sonar. Sends SettingsUpdate (0x0004)
+        followed by SettingsCommit (0x0007, mode=0), then reads back via MASK_NETWORK when verify=True.
+        """
+        cur = self.network or self.network_settings()
+        new_dhcp_client = cur.dhcp_client if dhcp_client is None else bool(dhcp_client)
+        if dhcp_server is None:
+            new_dhcp_server = False if new_dhcp_client else cur.dhcp_server
+        else:
+            new_dhcp_server = bool(dhcp_server)
+        ns = NetworkSettings(
+            ip=cur.ip if ip is None else str(ip).strip(),
+            mask=cur.mask if mask is None else str(mask).strip(),
+            gateway=cur.gateway if gateway is None else str(gateway).strip(),
+            dhcp_client=new_dhcp_client,
+            dhcp_server=new_dhcp_server,
+            multicast=cur.multicast if multicast is None else str(multicast).strip(),
+            multicast_port=cur.multicast_port if multicast_port is None else int(multicast_port),
+        )
+        sonar = network_to_xml(ns)
+        try:
+            with self._send_lock:
+                self._sock.sendall(xml_message(SETTINGS_UPDATE, sonar))
+                self._sock.sendall(message(SETTINGS_COMMIT, struct.pack(">II", COMMIT_SAVE, 0)))
+        except OSError as e:
+            raise NetError(f"network settings commit failed: {e}") from None
+        if verify:
+            return self.network_settings()
+        with self._lock:
+            self.network = ns
+        return ns
+
+    def revert_factory_settings(self, verify=True):
+        """Reverts all user settings on the sonar to factory defaults (IP 192.168.1.45) on next boot."""
+        self.send(SETTINGS_COMMIT, struct.pack(">II", COMMIT_FACTORY, 0))
+        if verify:
+            return self.network_settings()
+        return None
 
     # --- pings ---
     def ping(self, head=0, flags=PING_FLAGS, parameter=0xFFFFFFFF):
